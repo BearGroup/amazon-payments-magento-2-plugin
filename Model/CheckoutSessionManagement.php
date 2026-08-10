@@ -46,6 +46,7 @@ use Magento\Framework\App\ObjectManager;
 use Magento\Framework\Exception\EmailNotConfirmedException;
 use Magento\Framework\Exception\InvalidEmailOrPasswordException;
 use Magento\Framework\Exception\State\UserLockedException;
+use Magento\Store\Model\ScopeInterface;
 
 class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManagementInterface
 {
@@ -686,7 +687,11 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
         if ($order->getBaseCurrencyCode() != $order->getOrderCurrencyCode()) {
             $formattedAmount = $formattedAmount . ' [' . $order->formatPriceTxt($payment->getAmountOrdered()) . ']';
         }
-        if ($this->amazonConfig->getPaymentAction() == PaymentAction::AUTHORIZE_AND_CAPTURE) {
+        $paymentAction = $this->amazonConfig->getPaymentAction(
+            ScopeInterface::SCOPE_STORE,
+            $order->getStoreId()
+        );
+        if ($paymentAction == PaymentAction::AUTHORIZE_AND_CAPTURE) {
             $message = __('Captured amount of %1 online.', $formattedAmount);
         } else {
             $message = __('Authorized amount of %1.', $formattedAmount);
@@ -1351,8 +1356,12 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
             $transaction = $this->getTransaction($amazonCompleteCheckoutResult['checkoutSessionId']);
             $completeCheckoutStatus = $amazonCompleteCheckoutResult['status'] ?? '404';
 
-            if ($completeCheckoutStatus != '202' &&
-                $this->amazonConfig->getPaymentAction() == PaymentAction::AUTHORIZE_AND_CAPTURE) {
+            $paymentAction = $this->amazonConfig->getPaymentAction(
+                ScopeInterface::SCOPE_STORE,
+                $order->getStoreId()
+            );
+
+            if ($completeCheckoutStatus != '202' && $paymentAction == PaymentAction::AUTHORIZE_AND_CAPTURE) {
                 // capture on Amazon Pay
                 $this->amazonAdapter->captureCharge(
                     $order->getStoreId(),
