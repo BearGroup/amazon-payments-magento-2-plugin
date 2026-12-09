@@ -148,6 +148,9 @@ abstract class AbstractOperation
     {
         $transactionId = $order->getPayment()->getLastTransId();
         $transaction = $this->getTransaction($transactionId);
-        $transaction->setIsClosed(true)->save();
+        // the transaction can be missing, for example when the checkout could not store it
+        if ($transaction) {
+            $transaction->setIsClosed(true)->save();
+        }
     }
 }

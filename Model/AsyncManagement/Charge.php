@@ -16,11 +16,12 @@
 
 namespace Amazon\Pay\Model\AsyncManagement;
 
+use Amazon\Pay\Model\CaptureAnswer;
 use Amazon\Pay\Model\Config\Source\PaymentAction;
 use Amazon\Pay\Model\Invoice\OpenInvoiceCanceller;
+use Amazon\Pay\Plugin\SendEmail;
 use Magento\Framework\App\ObjectManager;
 use Magento\Sales\Api\Data\TransactionInterface as Transaction;
-use Magento\Sales\Api\Data\InvoiceInterface;
 use Magento\Sales\Api\Data\OrderInterface;
 use Magento\Sales\Model\Order;
 use Magento\Sales\Model\Order\Invoice;
@@ -80,6 +81,18 @@ class Charge extends AbstractOperation
     private $openInvoiceCanceller;
 
     /**
+     * @var CaptureAnswer
+     */
+    private $captureAnswer;
+
+    /**
+     * Reason of the last capture that Amazon rejected, for the report on the order
+     *
+     * @var string
+     */
+    private $lastCaptureRejection = '';
+
+    /**
      * Charge constructor.
      *
      * @param \Magento\Framework\Api\SearchCriteriaBuilder $searchCriteriaBuilder
@@ -95,6 +108,7 @@ class Charge extends AbstractOperation
      * @param \Amazon\Pay\Model\AmazonConfig $amazonConfig
      * @param \Magento\Framework\Event\ManagerInterface $eventManager
      * @param OpenInvoiceCanceller|null $openInvoiceCanceller
+     * @param CaptureAnswer|null $captureAnswer
      */
     public function __construct(
         \Magento\Framework\Api\SearchCriteriaBuilder $searchCriteriaBuilder,
@@ -109,7 +123,8 @@ class Charge extends AbstractOperation
         \Magento\Backend\Model\UrlInterface $urlBuilder,
         \Amazon\Pay\Model\AmazonConfig $amazonConfig,
         \Magento\Framework\Event\ManagerInterface $eventManager,
-        ?OpenInvoiceCanceller $openInvoiceCanceller = null
+        ?OpenInvoiceCanceller $openInvoiceCanceller = null,
+        ?CaptureAnswer $captureAnswer = null
     ) {
         parent::__construct($orderRepository, $transactionRepository, $searchCriteriaBuilder);
         $this->amazonAdapter = $amazonAdapter;
@@ -123,6 +138,7 @@ class Charge extends AbstractOperation
         $this->eventManager = $eventManager;
         $this->openInvoiceCanceller = $openInvoiceCanceller
             ?: ObjectManager::getInstance()->get(OpenInvoiceCanceller::class);
+        $this->captureAnswer = $captureAnswer ?: ObjectManager::getInstance()->get(CaptureAnswer::class);
     }
 
     /**
@@ -134,13 +150,37 @@ class Charge extends AbstractOperation
      */
     protected function loadInvoice($chargeId, OrderInterface $order)
     {
-        $this->searchCriteriaBuilder->addFilter(InvoiceInterface::TRANSACTION_ID, $chargeId . '%', 'like');
-        $this->searchCriteriaBuilder->addFilter(InvoiceInterface::ORDER_ID, $order->getEntityId());
-        $this->searchCriteriaBuilder->setPageSize(1);
-        $this->searchCriteriaBuilder->setCurrentPage(1);
-        $searchCriteria = $this->searchCriteriaBuilder->create();
-        $invoices = $this->invoiceRepository->getList($searchCriteria)->getItems();
-        return count($invoices) ? current($invoices) : null;
+        // An invoice made at checkout keeps the ID of the checkout session until it is paid, when it gets the charge
+        // ID. Such an invoice belongs to the charge of the checkout, which is the charge of the payment's last
+        // transaction. The invoices are read from the order, so that they work on this order instance.
+        $lastTransactionId = (string) $order->getPayment()->getLastTransId();
+        $isCheckoutCharge = $chargeId && strpos($lastTransactionId, (string) $chargeId) === 0;
+        $checkoutInvoice = null;
+        foreach ($order->getInvoiceCollection() as $invoice) {
+            $transactionId = (string) $invoice->getTransactionId();
+            if ($chargeId && strpos($transactionId, (string) $chargeId) === 0) {
+                return $invoice;
+            }
+            if ($isCheckoutCharge && !$this->isChargeId($transactionId)
+                && (!$checkoutInvoice || $checkoutInvoice->getState() == Invoice::STATE_CANCELED)
+            ) {
+                // an invoice that is not canceled is the one to act on, when an earlier one was canceled
+                $checkoutInvoice = $invoice;
+            }
+        }
+
+        return $checkoutInvoice;
+    }
+
+    /**
+     * Whether the value is an Amazon Pay charge ID, with or without a suffix such as -capture
+     *
+     * @param string $value
+     * @return bool
+     */
+    private function isChargeId($value)
+    {
+        return (bool) preg_match('/^[A-Z]\d{2}-\d{7}-\d{7}-[A-Z]\d{6}/', (string) $value);
     }
 
     /**
@@ -204,15 +244,16 @@ class Charge extends AbstractOperation
                     ScopeInterface::SCOPE_STORE,
                     $order->getStoreId()
                 );
+                $captureRejected = false;
                 if ($paymentAction == PaymentAction::AUTHORIZE_AND_CAPTURE && $state == 'Authorized') {
-                    $this->amazonAdapter->captureCharge(
-                        $order->getStoreId(),
-                        $chargeId,
-                        $order->getGrandTotal(),
-                        $order->getOrderCurrencyCode()
-                    );
-                    $charge = $this->amazonAdapter->getCharge($order->getStoreId(), $chargeId);
-                    $state = $charge['statusDetails']['state'];
+                    $captured = $this->captureAuthorizedCharge($order, $chargeId);
+                    if ($captured === null) {
+                        // not known whether the capture was made: the order stays in payment review, checked again
+                        return false;
+                    }
+                    $charge = $captured;
+                    $state = $charge['statusDetails']['state'] ?? '';
+                    $captureRejected = $state == 'Authorized' && $this->lastCaptureRejection !== '';
                 }
 
                 $complete = false;
@@ -223,12 +264,23 @@ class Charge extends AbstractOperation
                         $complete = true;
                         break;
                     case 'Canceled':
-                        $this->setProcessing($order);
-                        $this->cancel($order, $charge['statusDetails'], $chargeId);
+                        // the order leaves payment review only so that it can be canceled: no confirmation email.
+                        // The flag is removed afterwards, because the same order instance can be used again in
+                        // this process, for example for another charge of the order.
+                        $order->setData(SendEmail::SKIP_CONFIRMATION_FLAG, true);
+                        try {
+                            $this->setProcessing($order);
+                            $this->cancel($order, $charge['statusDetails'], $chargeId);
+                        } finally {
+                            $order->unsetData(SendEmail::SKIP_CONFIRMATION_FLAG);
+                        }
                         $complete = true;
                         break;
                     case 'Authorized':
                         $this->authorize($order, $chargeId);
+                        if ($captureRejected) {
+                            $this->reportCaptureRejected($order, $chargeId);
+                        }
                         $complete = true;
                         break;
                     case 'Captured':
@@ -257,12 +309,41 @@ class Charge extends AbstractOperation
      */
     public function decline($order, $chargeId, $detail)
     {
-        $invoice = $this->loadInvoice($chargeId, $order);
-        if ($invoice) {
-            $invoice->cancel();
-            $order->addRelatedObject($invoice);
+        // canceling the invoice and the order passes through processing: no confirmation email. The flag is removed
+        // afterwards, because the same order instance can be used again in this process.
+        $order->setData(SendEmail::SKIP_CONFIRMATION_FLAG, true);
+        try {
+            $this->declineOrder($order, $chargeId);
+        } finally {
+            $order->unsetData(SendEmail::SKIP_CONFIRMATION_FLAG);
         }
-        if ($order->canHold() || $order->isPaymentReview()) {
+    }
+
+    /**
+     * Cancel the invoice of a declined charge and the order, see decline()
+     *
+     * @param \Magento\Sales\Model\Order $order
+     * @param string $chargeId
+     * @return void
+     */
+    private function declineOrder($order, $chargeId)
+    {
+        $canCancelOrder = $order->canHold() || $order->isPaymentReview();
+        $invoice = $this->loadInvoice($chargeId, $order);
+        $otherInvoiceActive = $this->hasOtherActiveInvoice($order, $invoice);
+        $invoiceCanceled = false;
+        // only together with the order changes below, which save it: an invoice canceled otherwise would not be saved
+        if ($canCancelOrder && $invoice && $invoice->canCancel()) {
+            // takes the invoiced quantities and totals off the order, so that its items can be canceled below
+            $this->openInvoiceCanceller->cancel($invoice);
+            $order->addRelatedObject($invoice);
+            $invoiceCanceled = true;
+        }
+        if ($canCancelOrder && $otherInvoiceActive) {
+            $this->keepOrderOfDeclinedCharge($order, $chargeId, $invoiceCanceled);
+            return;
+        }
+        if ($canCancelOrder) {
             $this->closeLastTransaction($order);
             $chargePermissionId = $order->getPayment()->getAdditionalInformation()['charge_permission_id'] ?? '';
             if (!empty($chargePermissionId)) {
@@ -278,6 +359,12 @@ class Charge extends AbstractOperation
             }
 
             $this->setOrderState($order, 'canceled');
+            // canceling the items releases their stock, as a failed checkout does. Order::cancel() is not used,
+            // because it would close the charge permission at Amazon a second time; coupon usage, store credit and
+            // reward points are not returned here, as before.
+            foreach ($order->getAllItems() as $item) {
+                $item->cancel();
+            }
             $payment = $order->getPayment();
             $transaction = $this->transactionBuilder->setPayment($payment)
                 ->setOrder($order)
@@ -296,6 +383,84 @@ class Charge extends AbstractOperation
             $this->asyncLogger->info('Charge declined for Order #' . $order->getIncrementId());
             $this->eventManager->dispatch('amazon_pay_async_payment_declined', ['order' => $order]);
         }
+    }
+
+    /**
+     * Whether the order has a paid invoice, or an open invoice of another charge, besides the given one
+     *
+     * Such an order is not canceled when one charge is declined: the paid part must stay refundable with a credit
+     * memo, and closing the charge permission would cancel the other pending charges.
+     *
+     * @param \Magento\Sales\Model\Order $order
+     * @param Invoice|null $invoice the invoice of the declined charge
+     * @return bool
+     */
+    private function hasOtherActiveInvoice($order, $invoice)
+    {
+        foreach ($order->getInvoiceCollection() as $otherInvoice) {
+            if ($invoice && $otherInvoice->getId() == $invoice->getId()) {
+                continue;
+            }
+            if (in_array($otherInvoice->getState(), [Invoice::STATE_PAID, Invoice::STATE_OPEN])) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Keep an order whose other charges are paid or pending when one charge is declined
+     *
+     * Only the invoice of the declined charge is canceled (see declineOrder()). The charge permission stays open.
+     *
+     * The buyer gets no "payment declined" email: it asks to place the order again, which is wrong for an order
+     * that is kept and partly paid.
+     *
+     * @param \Magento\Sales\Model\Order $order
+     * @param string $chargeId
+     * @param bool $invoiceCanceled whether the invoice of the declined charge was canceled
+     * @return void
+     */
+    private function keepOrderOfDeclinedCharge($order, $chargeId, $invoiceCanceled)
+    {
+        if ($invoiceCanceled) {
+            $comment = __(
+                'Amazon declined the capture of charge %1. Its unpaid invoice is canceled; the order is kept because'
+                . ' it has other paid or pending invoices.',
+                $chargeId
+            )->render();
+        } else {
+            $comment = __(
+                'Amazon declined the capture of charge %1. No unpaid invoice of this charge was found; the order is'
+                . ' kept because it has other paid or pending invoices.',
+                $chargeId
+            )->render();
+        }
+        // a repeated notification of the same charge is reported once
+        if ($this->hasStatusHistoryComment($order, $comment)) {
+            return;
+        }
+        if ($order->isPaymentReview()) {
+            $this->setProcessing($order);
+        }
+        $order->addStatusHistoryComment($comment);
+        $order->save();
+
+        $this->notifier->addNotice(
+            __('Charge declined'),
+            __(
+                'Amazon declined charge %1 of Order #%2. The order is kept because it has other paid or pending'
+                . ' invoices; check the items of the declined charge.',
+                $chargeId,
+                $order->getIncrementId()
+            ),
+            $this->urlBuilder->getUrl('sales/order/view', ['order_id' => $order->getId()])
+        );
+        $this->asyncLogger->info(
+            'Charge ' . $chargeId . ' of Order #' . $order->getIncrementId() . ' declined, order kept: it has other'
+            . ' paid or pending invoices'
+        );
     }
 
     /**
@@ -366,11 +531,111 @@ class Charge extends AbstractOperation
     private function isInvoiceOfAnotherCharge($invoice, $chargeId)
     {
         $transactionId = (string) $invoice->getTransactionId();
-        if (!$chargeId || !preg_match('/^[A-Z]\d{2}-\d{7}-\d{7}-[A-Z]\d{6}/', $transactionId)) {
+        if (!$chargeId || !$this->isChargeId($transactionId)) {
             return false;
         }
 
         return strpos($transactionId, (string) $chargeId) !== 0;
+    }
+
+    /**
+     * Capture an authorized charge and return the charge to act on
+     *
+     * The answer to the capture decides, as at checkout: a successful answer is the charge with its new state. After a
+     * rejection the charge is read again, because an earlier attempt may have captured it. When the answer gives no
+     * certainty, null is returned: a charge read now can still show the state from before the capture, so the charge
+     * is checked again in a later run.
+     *
+     * @param \Magento\Sales\Model\Order $order
+     * @param string $chargeId
+     * @return array|null
+     */
+    private function captureAuthorizedCharge($order, $chargeId)
+    {
+        $this->lastCaptureRejection = '';
+        try {
+            $answer = $this->amazonAdapter->captureCharge(
+                $order->getStoreId(),
+                $chargeId,
+                $order->getGrandTotal(),
+                $order->getOrderCurrencyCode()
+            );
+        } catch (\Exception $e) {
+            $answer = null;
+            $this->asyncLogger->error(
+                'Capture of charge ' . $chargeId . ' of Order #' . $order->getIncrementId() . ' gave no answer: '
+                . $e->getMessage()
+            );
+        }
+
+        if ($this->captureAnswer->getState($answer) !== '') {
+            return $answer;
+        }
+
+        if ($this->captureAnswer->isRejected($answer)) {
+            $charge = $this->amazonAdapter->getCharge($order->getStoreId(), $chargeId);
+            $chargeState = $charge['statusDetails']['state'] ?? '';
+            // InvalidChargeStatus says that the charge can no longer be captured, for example because an earlier
+            // attempt captured it; a charge read as authorized then shows the state from before that capture
+            $staleRead = $chargeState == 'Authorized' && ($answer['reasonCode'] ?? '') == 'InvalidChargeStatus';
+            if ($chargeState !== '' && !$staleRead) {
+                $this->lastCaptureRejection = $this->captureAnswer->describe($answer);
+                return $charge;
+            }
+        }
+
+        $comment = __(
+            'The capture of charge %1 gave no clear answer (%2). The order stays in payment review and the charge'
+            . ' is checked again.',
+            $chargeId,
+            $this->captureAnswer->describe($answer)
+        );
+        $this->asyncLogger->error($comment->render() . ' Order #' . $order->getIncrementId());
+        if (!$this->hasStatusHistoryComment($order, $comment->render())) {
+            $order->addStatusHistoryComment($comment->render());
+            $order->save();
+        }
+
+        return null;
+    }
+
+    /**
+     * Comment on the order and notify the admin that Amazon rejected the capture, so the payment is only authorized
+     *
+     * @param \Magento\Sales\Model\Order $order
+     * @param string $chargeId
+     * @return void
+     */
+    private function reportCaptureRejected($order, $chargeId)
+    {
+        $reason = $this->lastCaptureRejection;
+        $comment = __(
+            'Amazon rejected the capture of charge %1: %2. The payment is only authorized: capture it before'
+            . ' you ship the order.',
+            $chargeId,
+            $reason
+        )->render();
+        // a repeated notification of the same charge is reported once
+        if ($this->hasStatusHistoryComment($order, $comment)) {
+            return;
+        }
+        $this->asyncLogger->error(
+            'Amazon rejected the capture of charge ' . $chargeId . ' of Order #' . $order->getIncrementId() . ': '
+            . $reason . '. The payment is only authorized'
+        );
+        $order->addStatusHistoryComment($comment);
+        $order->save();
+        $this->notifier->addNotice(
+            __('Amazon Pay capture rejected'),
+            __(
+                'Amazon rejected the capture of charge %1 of Order #%2 (%3). The payment is only authorized: capture'
+                . ' it before you ship the order.',
+                $chargeId,
+                $order->getIncrementId(),
+                $reason
+            ),
+            $this->urlBuilder->getUrl('sales/order/view', ['order_id' => $order->getId()])
+        );
     }
 
     /**
@@ -419,8 +684,11 @@ class Charge extends AbstractOperation
      */
     public function capture($order, $chargeId, $chargeAmount)
     {
-        // Try to load invoice based on charge ID or from the order
+        // Try to load invoice based on charge ID or from the order; a canceled invoice cannot be paid
         $invoice = $this->loadInvoice($chargeId, $order);
+        if ($invoice && $invoice->getState() == Invoice::STATE_CANCELED) {
+            $invoice = null;
+        }
 
         // Create invoice if we didn't find one for the chargeId but can invoice
         if (!$invoice && $order->canInvoice()) {
@@ -430,10 +698,11 @@ class Charge extends AbstractOperation
 
         // Finally, load from the order if all else fails
         if (!$invoice) {
-            $invoice = $order->getInvoiceCollection()->getFirstItem();
-            // an order without invoices gives an empty invoice object, which cannot be checked or captured
-            if (!$invoice->getId()) {
-                $invoice = null;
+            foreach ($order->getInvoiceCollection() as $orderInvoice) {
+                if ($orderInvoice->getState() != Invoice::STATE_CANCELED) {
+                    $invoice = $orderInvoice;
+                    break;
+                }
             }
         }
 

@@ -24,6 +24,11 @@ use Amazon\Pay\Gateway\Config\Config;
 class SendEmail
 {
     /**
+     * Order data flag: the order moves to Processing only on its way to being canceled, so no email is sent
+     */
+    public const SKIP_CONFIRMATION_FLAG = 'amazon_pay_skip_confirmation_email';
+
+    /**
      * @var OrderSender
      */
     private $orderSender;
@@ -65,6 +70,9 @@ class SendEmail
                     !empty($subject->getStatusHistories()) &&
                     !$subject->getEmailSent()
                     ) {
+                    if ($subject->getData(self::SKIP_CONFIRMATION_FLAG)) {
+                        return $result;
+                    }
                     // Order cancellation flow can pass through Processing transiently
                     foreach ($subject->getAllItems() as $item) {
                         if ($item->getQtyCanceled() > 0) {

@@ -272,6 +272,11 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
     private $notifier;
 
     /**
+     * @var CaptureAnswer
+     */
+    private $captureAnswer;
+
+    /**
      * CheckoutSessionManagement constructor.
      *
      * @param \Magento\Store\Model\StoreManagerInterface $storeManager
@@ -312,6 +317,7 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
      * @param AccountManagementInterface|null $accountManagement
      * @param OpenInvoiceCanceller|null $openInvoiceCanceller
      * @param \Magento\Framework\Notification\NotifierInterface|null $notifier
+     * @param CaptureAnswer|null $captureAnswer
      */
     public function __construct(
         \Magento\Store\Model\StoreManagerInterface $storeManager,
@@ -351,7 +357,8 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
         UpdateCouponUsages $updateCouponUsages,
         ?AccountManagementInterface $accountManagement = null,
         ?OpenInvoiceCanceller $openInvoiceCanceller = null,
-        ?\Magento\Framework\Notification\NotifierInterface $notifier = null
+        ?\Magento\Framework\Notification\NotifierInterface $notifier = null,
+        ?CaptureAnswer $captureAnswer = null
     ) {
         $this->storeManager = $storeManager;
         $this->quoteIdMaskFactory = $quoteIdMaskFactory;
@@ -394,6 +401,7 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
             ?: ObjectManager::getInstance()->get(OpenInvoiceCanceller::class);
         $this->notifier = $notifier
             ?: ObjectManager::getInstance()->get(\Magento\Framework\Notification\NotifierInterface::class);
+        $this->captureAnswer = $captureAnswer ?: ObjectManager::getInstance()->get(CaptureAnswer::class);
     }
 
     /**
@@ -699,6 +707,34 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
         }
 
         return $chargeState;
+    }
+
+    /**
+     * Remember whether the capture of the order was made, so that a failure in a later step does not cancel it
+     *
+     * @param OrderInterface $order
+     * @param string $chargeState state from getChargeStateAfterCapture()
+     * @param bool $captureAttempted
+     * @return void
+     */
+    private function trackCaptureState($order, $chargeState, $captureAttempted)
+    {
+        $orderId = $order->getId();
+        if (in_array($chargeState, ['Captured', 'CaptureInitiated'])) {
+            $this->capturedOrderIds[$orderId] = $chargeState;
+        } elseif (in_array($chargeState, ['Declined', 'Canceled'])) {
+            // a final state: no money was taken
+            unset($this->capturedOrderIds[$orderId]);
+        } elseif ($chargeState !== '') {
+            // not captured, for example still authorized; after a capture without an answer this is not proof,
+            // because a charge read right after the capture can still show the state from before it
+            if (($this->capturedOrderIds[$orderId] ?? '') != self::CAPTURE_STATE_UNKNOWN) {
+                unset($this->capturedOrderIds[$orderId]);
+            }
+        } elseif ($captureAttempted) {
+            // the capture may have been made: keep the order if a later step fails
+            $this->capturedOrderIds[$orderId] = self::CAPTURE_STATE_UNKNOWN;
+        }
     }
 
     /**
@@ -1531,6 +1567,7 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
             $captureState = '';
             $invoicePaid = false;
             $unfinishedCaptureState = null;
+            $queueAuthorizedCharge = false;
             if ($completeCheckoutStatus != '202' && $paymentAction == PaymentAction::AUTHORIZE_AND_CAPTURE) {
                 $captureAttempted = true;
                 // capture on Amazon Pay; an error answer is returned, not thrown, and has no charge state
@@ -1541,8 +1578,17 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
                         $order->getGrandTotal(),
                         $order->getOrderCurrencyCode()
                     );
-                    if (in_array($captureResponse['status'] ?? null, [200, 201])) {
-                        $captureState = $captureResponse['statusDetails']['state'] ?? '';
+                    $captureState = $this->captureAnswer->getState($captureResponse);
+                    if ($this->captureAnswer->isUncertain($captureResponse)) {
+                        // a server error or an empty answer: the capture may still have been made, so the order
+                        // is kept like a captured one until the charge state read below shows otherwise
+                        $this->capturedOrderIds[$order->getId()] = self::CAPTURE_STATE_UNKNOWN;
+                        $this->logger->error(
+                            'Capture of charge ' . $chargeId . ' of Order #' . $order->getIncrementId()
+                            . ' did not show whether the capture was made: '
+                            . ($captureResponse['statusDetails']['state'] ?? 'no charge state') . ', '
+                            . $this->captureAnswer->describe($captureResponse)
+                        );
                     }
                 } catch (\Exception $captureException) {
                     // no answer: the capture may still have been made, so the order is kept like a captured one
@@ -1573,6 +1619,10 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
             $chargePermissionId = $amazonCharge['chargePermissionId']
                 ?? $amazonCompleteCheckoutResult['chargePermissionId'];
 
+            // remember the state of the charge before the next call, so that a failure there keeps a captured order
+            $chargeState = $this->getChargeStateAfterCapture($amazonCharge, $captureState);
+            $this->trackCaptureState($order, $chargeState, $captureAttempted);
+
             // @TODO: for recurring, the order incremenet ID needs to be updated on the charge
             //Send merchantReferenceId to Amazon
             $this->amazonAdapter->updateChargePermission(
@@ -1580,17 +1630,6 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
                 $chargePermissionId,
                 ['merchantReferenceId' => $order->getIncrementId()]
             );
-
-            $chargeState = $this->getChargeStateAfterCapture($amazonCharge, $captureState);
-            if (in_array($chargeState, ['Captured', 'CaptureInitiated'])) {
-                $this->capturedOrderIds[$order->getId()] = $chargeState;
-            } elseif ($chargeState !== '') {
-                // the charge was not captured, for example it is still authorized or it was declined
-                unset($this->capturedOrderIds[$order->getId()]);
-            } elseif ($captureAttempted) {
-                // the capture may have been made: keep the order if a later step fails
-                $this->capturedOrderIds[$order->getId()] = self::CAPTURE_STATE_UNKNOWN;
-            }
 
             switch ($chargeState) {
                 case 'AuthorizationInitiated':
@@ -1604,6 +1643,13 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
                         // the capture failed: the charge is only authorized, so the invoice must not be paid
                         $this->setCapturePending($payment, $transaction);
                         $unfinishedCaptureState = $chargeState;
+                        break;
+                    }
+                    if ($paymentAction == PaymentAction::AUTHORIZE_AND_CAPTURE) {
+                        // the authorization was pending when the checkout completed, so no capture was sent: the
+                        // async process captures the charge, and the invoice is paid only after that
+                        $this->setCapturePending($payment, $transaction);
+                        $queueAuthorizedCharge = true;
                         break;
                     }
                     $this->setProcessing($payment);
@@ -1670,6 +1716,8 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
             // queued last: when a step above fails, the order is canceled or kept below, and is not queued here
             if ($unfinishedCaptureState !== null) {
                 $this->queueUnfinishedCapture($order, $chargeId, $unfinishedCaptureState);
+            } elseif ($queueAuthorizedCharge) {
+                $this->asyncManagement->queuePendingAuthorization($chargeId);
             }
             return ['success'=>true];
         } catch (\Exception $e) {
