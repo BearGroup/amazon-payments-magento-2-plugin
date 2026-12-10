@@ -22,7 +22,9 @@ namespace Amazon\Pay\Model;
  * AmazonPayAdapter::captureCharge() returns an error answer as an array with its HTTP status, and does not throw. Only
  * a successful answer carries the charge state. An error answer shows that the capture was not made only when it is a
  * client error that is not retried; after a server error, an empty answer or a retried error the capture may have
- * been made, because the SDK retries 408, 425, 429 and server errors with the same idempotency key.
+ * been made, because the SDK retries 408, 425, 429 and server errors with the same idempotency key. A rejection with
+ * InvalidChargeStatus shows that this capture was not made, but not that the charge was not captured by an earlier
+ * attempt, see mayFollowEarlierCapture().
  */
 class CaptureAnswer
 {
@@ -66,6 +68,21 @@ class CaptureAnswer
 
         return is_numeric($status) && $status >= 400 && $status < 500
             && !in_array((int) $status, self::RETRIED_STATUSES);
+    }
+
+    /**
+     * Whether a rejection leaves open that an earlier attempt captured the charge
+     *
+     * InvalidChargeStatus says that the charge can no longer be captured, for example because an earlier attempt
+     * captured it. A charge read right after it as Authorized can still show the state from before that capture, so
+     * only a read that shows a capture result (see CAPTURE_RESULT_STATES) decides what happened.
+     *
+     * @param mixed $answer
+     * @return bool
+     */
+    public function mayFollowEarlierCapture($answer)
+    {
+        return $this->isRejected($answer) && ($answer['reasonCode'] ?? '') == 'InvalidChargeStatus';
     }
 
     /**

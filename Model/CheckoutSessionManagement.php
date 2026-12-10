@@ -260,7 +260,8 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
     /**
      * Capture state of the orders whose charge was or may have been captured at Amazon in this request, by order ID
      *
-     * The state is Captured, CaptureInitiated, or CAPTURE_STATE_UNKNOWN when the capture gave no answer.
+     * The state is Captured, CaptureInitiated, or CAPTURE_STATE_UNKNOWN when the capture gave no answer or was rejected
+     * in a way that may follow an earlier capture (see CaptureAnswer::mayFollowEarlierCapture()).
      *
      * @var string[]
      */
@@ -726,8 +727,9 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
             // a final state: no money was taken
             unset($this->capturedOrderIds[$orderId]);
         } elseif ($chargeState !== '') {
-            // not captured, for example still authorized; after a capture without an answer this is not proof,
-            // because a charge read right after the capture can still show the state from before it
+            // not captured, for example still authorized; after a capture without an answer, or one that may follow
+            // an earlier capture, this is not proof, because a charge read right after the capture can still show
+            // the state from before it
             if (($this->capturedOrderIds[$orderId] ?? '') != self::CAPTURE_STATE_UNKNOWN) {
                 unset($this->capturedOrderIds[$orderId]);
             }
@@ -758,6 +760,11 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
      * process marks the invoice paid when Amazon reports the charge as captured, cancels the order when the charge is
      * declined, and captures an authorized charge again.
      *
+     * The charge is queued before the capture is reported as queued. When queuing fails, the exception goes to the
+     * caller, which handles it as any failed step: an order whose capture may have been made is kept, and its charge
+     * is queued again or reported as not queued. A failure while reporting is only logged: the charge is queued
+     * already, and the caller would queue it a second time.
+     *
      * @param OrderInterface $order
      * @param string $chargeId
      * @param string $chargeState
@@ -765,7 +772,12 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
      */
     private function queueUnfinishedCapture($order, $chargeId, $chargeState)
     {
-        if ($chargeState != 'CaptureInitiated') {
+        $this->asyncManagement->queuePendingAuthorization($chargeId);
+        if ($chargeState == 'CaptureInitiated') {
+            return;
+        }
+
+        try {
             $this->logger->error(
                 'Amazon did not confirm the capture of charge ' . $chargeId . ' of Order #' . $order->getIncrementId()
                 . ' (charge state: ' . ($chargeState ?: 'unknown') . '). The order stays in payment review and the'
@@ -780,18 +792,21 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
                 )
             );
             $this->orderRepository->save($order);
-            $this->notifyAdmin(
-                __('Amazon Pay capture not confirmed'),
-                __(
-                    'Amazon did not confirm the capture of charge %1 of Order #%2. The order stays in payment'
-                    . ' review and the async process checks the charge again. If the order then goes to processing'
-                    . ' without a paid invoice, the payment is only authorized: capture it before you ship the order.',
-                    $chargeId,
-                    $order->getIncrementId()
-                )
+        } catch (\Exception $e) {
+            $this->logger->error(
+                'Unable to add the capture comment to Order #' . $order->getIncrementId() . ': ' . $e->getMessage()
             );
         }
-        $this->asyncManagement->queuePendingAuthorization($chargeId);
+        $this->notifyAdmin(
+            __('Amazon Pay capture not confirmed'),
+            __(
+                'Amazon did not confirm the capture of charge %1 of Order #%2. The order stays in payment'
+                . ' review and the async process checks the charge again. If the order then goes to processing'
+                . ' without a paid invoice, the payment is only authorized: capture it before you ship the order.',
+                $chargeId,
+                $order->getIncrementId()
+            )
+        );
     }
 
     /**
@@ -1587,6 +1602,16 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
                             'Capture of charge ' . $chargeId . ' of Order #' . $order->getIncrementId()
                             . ' did not show whether the capture was made: '
                             . ($captureResponse['statusDetails']['state'] ?? 'no charge state') . ', '
+                            . $this->captureAnswer->describe($captureResponse)
+                        );
+                    } elseif ($this->captureAnswer->mayFollowEarlierCapture($captureResponse)) {
+                        // an earlier attempt may have captured the charge, and the charge read below can still show
+                        // it as authorized: the order is kept like a captured one until a read shows a capture result
+                        // (as in the async process, see Charge::captureAuthorizedCharge())
+                        $this->capturedOrderIds[$order->getId()] = self::CAPTURE_STATE_UNKNOWN;
+                        $this->logger->error(
+                            'Capture of charge ' . $chargeId . ' of Order #' . $order->getIncrementId()
+                            . ' was rejected in a way that does not show whether an earlier attempt captured it: '
                             . $this->captureAnswer->describe($captureResponse)
                         );
                     }

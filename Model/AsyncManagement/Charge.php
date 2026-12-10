@@ -344,7 +344,6 @@ class Charge extends AbstractOperation
             return;
         }
         if ($canCancelOrder) {
-            $this->closeLastTransaction($order);
             $chargePermissionId = $order->getPayment()->getAdditionalInformation()['charge_permission_id'] ?? '';
             if (!empty($chargePermissionId)) {
                 $this->amazonAdapter->closeChargePermission(
@@ -358,21 +357,19 @@ class Charge extends AbstractOperation
                     . '; no charge permission ID associated with order');
             }
 
-            $this->setOrderState($order, 'canceled');
-            // canceling the items releases their stock, as a failed checkout does. Order::cancel() is not used,
-            // because it would close the charge permission at Amazon a second time; coupon usage, store credit and
-            // reward points are not returned here, as before.
-            foreach ($order->getAllItems() as $item) {
-                $item->cancel();
+            // Canceling an item releases its stock at once, before the order is saved. One DB transaction keeps the
+            // stock, the closed transaction and the order together: when a step fails, none of them is saved, and the
+            // retry does not release the stock again. The async process runs in a DB transaction already, a
+            // notification does not. The resource model runs the commit callbacks of the saves, as a save does.
+            $resource = $order->getResource();
+            $resource->beginTransaction();
+            try {
+                $this->cancelDeclinedOrder($order, $chargeId);
+                $resource->commit();
+            } catch (\Exception $e) {
+                $resource->rollBack();
+                throw $e;
             }
-            $payment = $order->getPayment();
-            $transaction = $this->transactionBuilder->setPayment($payment)
-                ->setOrder($order)
-                ->setTransactionId($chargeId)
-                ->setFailSafe(true)
-                ->build(Transaction::TYPE_AUTH);
-            $payment->addTransactionCommentsToOrder($transaction, __('Capture declined') . '.');
-            $order->save();
 
             $this->notifier->addNotice(
                 __('Charge declined'),
@@ -383,6 +380,33 @@ class Charge extends AbstractOperation
             $this->asyncLogger->info('Charge declined for Order #' . $order->getIncrementId());
             $this->eventManager->dispatch('amazon_pay_async_payment_declined', ['order' => $order]);
         }
+    }
+
+    /**
+     * Cancel the order of a declined charge, see declineOrder()
+     *
+     * @param \Magento\Sales\Model\Order $order
+     * @param string $chargeId
+     * @return void
+     */
+    private function cancelDeclinedOrder($order, $chargeId)
+    {
+        $this->closeLastTransaction($order);
+        $this->setOrderState($order, 'canceled');
+        // canceling the items releases their stock, as a failed checkout does. Order::cancel() is not used,
+        // because it would close the charge permission at Amazon a second time; coupon usage, store credit and
+        // reward points are not returned here, as before.
+        foreach ($order->getAllItems() as $item) {
+            $item->cancel();
+        }
+        $payment = $order->getPayment();
+        $transaction = $this->transactionBuilder->setPayment($payment)
+            ->setOrder($order)
+            ->setTransactionId($chargeId)
+            ->setFailSafe(true)
+            ->build(Transaction::TYPE_AUTH);
+        $payment->addTransactionCommentsToOrder($transaction, __('Capture declined') . '.');
+        $order->save();
     }
 
     /**
@@ -575,9 +599,8 @@ class Charge extends AbstractOperation
         if ($this->captureAnswer->isRejected($answer)) {
             $charge = $this->amazonAdapter->getCharge($order->getStoreId(), $chargeId);
             $chargeState = $charge['statusDetails']['state'] ?? '';
-            // InvalidChargeStatus says that the charge can no longer be captured, for example because an earlier
-            // attempt captured it; a charge read as authorized then shows the state from before that capture
-            $staleRead = $chargeState == 'Authorized' && ($answer['reasonCode'] ?? '') == 'InvalidChargeStatus';
+            // a charge read as authorized can show the state from before an earlier capture, see CaptureAnswer
+            $staleRead = $chargeState == 'Authorized' && $this->captureAnswer->mayFollowEarlierCapture($answer);
             if ($chargeState !== '' && !$staleRead) {
                 $this->lastCaptureRejection = $this->captureAnswer->describe($answer);
                 return $charge;
