@@ -657,6 +657,10 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
      * Swaps the checkoutSessionId that was originally stored on the sales_payment_transaction record with the
      * real payment charge (transaction) id. Also updates the payment's last transaction id to match.
      *
+     * The saves run in one DB transaction. Notifications and the async process find the order by the transaction,
+     * and its checkout invoice by the payment's last transaction id; a transaction saved without the payment would
+     * hide that invoice from them.
+     *
      * @param string $chargeId
      * @param \Magento\Sales\Api\Data\OrderPaymentInterface $payment
      * @param mixed $transaction
@@ -664,14 +668,32 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
      */
     private function updateTransactionId($chargeId, $payment, $transaction)
     {
-        $transaction->setTxnId($chargeId);
-        $this->transactionRepository->save($transaction);
+        $previousTxnId = $transaction->getTxnId();
+        $previousLastTransId = $payment->getLastTransId();
+        $invoice = $payment->getCreatedInvoice();
+        $previousInvoiceTransactionId = $invoice ? $invoice->getTransactionId() : null;
+        $resource = $payment->getResource();
+        $resource->beginTransaction();
+        try {
+            $transaction->setTxnId($chargeId);
+            $this->transactionRepository->save($transaction);
 
-        $payment->setLastTransId($chargeId);
-        $this->paymentRepository->save($payment);
+            $payment->setLastTransId($chargeId);
+            $this->paymentRepository->save($payment);
 
-        if ($invoice = $payment->getCreatedInvoice()) {
-            $invoice->setTransactionId($chargeId)->save();
+            if ($invoice) {
+                $invoice->setTransactionId($chargeId)->save();
+            }
+            $resource->commit();
+        } catch (\Throwable $e) {
+            // as stored: a later save of the order must not store the charge ID on the payment alone
+            $transaction->setTxnId($previousTxnId);
+            $payment->setLastTransId($previousLastTransId);
+            if ($invoice) {
+                $invoice->setTransactionId($previousInvoiceTransactionId);
+            }
+            $resource->rollBack();
+            throw $e;
         }
     }
 
@@ -1661,7 +1683,8 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
                     $payment->setIsTransactionClosed(false);
                     $this->setPending($payment);
                     $transaction->setIsClosed(false);
-                    $this->asyncManagement->queuePendingAuthorization($chargeId);
+                    // queued below, once the charge ID is stored: the async process finds the order by it
+                    $queueAuthorizedCharge = true;
                     break;
                 case 'Authorized':
                     if ($captureAttempted) {
@@ -1914,7 +1937,9 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
     /**
      * Store the charge ID on the checkout session transaction, as a completed checkout does
      *
-     * Notifications and the async process find the order by the charge ID. When the invoice is still unpaid, the
+     * Notifications and the async process find the order by the charge ID, and its checkout invoice by the payment's
+     * last transaction ID. Both are set here, also when the transaction already has the charge ID but the payment
+     * does not, which is left when the checkout failed between those saves. When the invoice is still unpaid, the
      * charge is also queued, so the async process marks the invoice paid once the capture is complete.
      *
      * @param string $amazonSessionId
@@ -1936,6 +1961,18 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
                     }
                     $this->updateTransactionId($chargeId, $order->getPayment(), $transaction);
                 }
+            } elseif (!$this->isPaymentOfCharge($order, $chargeId)) {
+                // the transaction has the charge ID, the payment still the checkout session ID
+                $payment = $order->getPayment();
+                $previousLastTransId = $payment->getLastTransId();
+                $payment->setLastTransId($chargeId);
+                try {
+                    $this->paymentRepository->save($payment);
+                } catch (\Exception $paymentException) {
+                    // as stored, so that the charge is not queued as linked below
+                    $payment->setLastTransId($previousLastTransId);
+                    throw $paymentException;
+                }
             }
         } catch (\Exception $transactionException) {
             $this->logger->error(
@@ -1949,8 +1986,9 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
         }
 
         try {
-            // the async process finds the order by the charge ID, so queue the charge only when that works
-            if ($this->getTransaction($chargeId)) {
+            // the async process finds the order and its invoice by the charge ID, so queue the charge only when that
+            // works: otherwise a decline would not find the checkout invoice and would keep the unpaid order
+            if ($this->getTransaction($chargeId) && $this->isPaymentOfCharge($order, $chargeId)) {
                 $this->asyncManagement->queuePendingAuthorization($chargeId);
                 $this->logger->error(
                     'Order #' . $order->getIncrementId() . ' has no paid invoice yet, charge ' . $chargeId
@@ -1969,6 +2007,18 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
             $captureComplete,
             'Order #' . $order->getIncrementId() . ' has no paid invoice and ' . $reason
         );
+    }
+
+    /**
+     * Whether the payment's last transaction is the charge, or a transaction of it such as its capture
+     *
+     * @param OrderInterface $order
+     * @param string $chargeId
+     * @return bool
+     */
+    private function isPaymentOfCharge($order, $chargeId)
+    {
+        return strpos((string) $order->getPayment()->getLastTransId(), (string) $chargeId) === 0;
     }
 
     /**
