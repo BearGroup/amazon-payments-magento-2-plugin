@@ -366,7 +366,7 @@ class Charge extends AbstractOperation
             try {
                 $this->cancelDeclinedOrder($order, $chargeId);
                 $resource->commit();
-            } catch (\Exception $e) {
+            } catch (\Throwable $e) {
                 $resource->rollBack();
                 throw $e;
             }

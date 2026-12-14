@@ -268,6 +268,16 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
     private $capturedOrderIds = [];
 
     /**
+     * IDs of the orders whose cancel failed and was rolled back in this request
+     *
+     * The rollback leaves the canceled items and invoices on the order instance. A second cancel of that instance
+     * would release no stock, because an item that is already canceled is skipped, so it works on a stored copy.
+     *
+     * @var bool[]
+     */
+    private $failedCancelOrderIds = [];
+
+    /**
      * @var \Magento\Framework\Notification\NotifierInterface
      */
     private $notifier;
@@ -909,6 +919,22 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
             $quote = $this->getQuote($order);
         }
 
+        if (isset($this->failedCancelOrderIds[$order->getId()])) {
+            $storedOrder = $this->loadStoredOrder($order);
+            if (!$storedOrder) {
+                throw new \Magento\Framework\Exception\LocalizedException(
+                    __('Order #%1 could not be reloaded to cancel it again.', $order->getIncrementId())
+                );
+            }
+            $order = $storedOrder;
+        }
+
+        // canceled before, for example in this request before a later step failed: the stock, the coupon usage and
+        // the subscription are not released again
+        if ($order->isCanceled()) {
+            return;
+        }
+
         // The money was captured. A canceled order cannot be refunded from the admin, so keep the order and
         // leave the refund decision to the merchant.
         if ($this->isPaymentCaptured($order)) {
@@ -923,6 +949,71 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
             return;
         }
 
+        if (!$reasonMessage) {
+            $reasonMessage = __('Something went wrong. Choose another payment method for checkout and try again.');
+        }
+
+        // Canceling an item releases its stock at once, before the order is saved. One DB transaction keeps the stock
+        // together with the order: when a step fails, neither is saved, and a later cancel of the same order, such as
+        // the retry in completeCheckoutSession() or the next run of the session cleanup, does not release the stock
+        // again. The resource model runs the commit callbacks of the saves, as a save does.
+        $resource = $order->getResource();
+        $resource->beginTransaction();
+        try {
+            $this->saveCanceledOrder($order, $reasonMessage);
+            $resource->commit();
+        } catch (\Throwable $e) {
+            // marked first: a retry must not use this instance, also when the rollback fails
+            $this->failedCancelOrderIds[$order->getId()] = true;
+            $resource->rollBack();
+            throw $e;
+        }
+        unset($this->failedCancelOrderIds[$order->getId()]);
+
+        // After the commit: the coupon usage is published to the message queue, which may run its own DB transaction
+        // and roll it back when publishing fails; inside the cancel transaction that would fail the cancel.
+        try {
+            $this->updateCouponUsages->execute($order, false);
+        } catch (\Exception $couponException) {
+            $this->logger->error(
+                'Unable to update the coupon usage of canceled Order #' . $order->getIncrementId() . ': '
+                . $couponException->getMessage()
+            );
+        }
+
+        // After the commit, and it does not throw: the order is canceled, and nothing cancels a canceled order again,
+        // so a subscription that cannot be canceled is reported to be canceled by hand.
+        try {
+            if ($this->subscriptionManager->hasSubscription($quote)) {
+                $this->subscriptionManager->cancel($order);
+            }
+        } catch (\Throwable $subscriptionException) {
+            $this->logger->error(
+                'Unable to cancel the subscription of canceled Order #' . $order->getIncrementId() . ': '
+                . $subscriptionException->getMessage()
+            );
+            $this->notifyAdmin(
+                __('Subscription not canceled'),
+                __(
+                    'Order #%1 was canceled, but its subscription could not be canceled. Cancel it by hand. Error: %2',
+                    $order->getIncrementId(),
+                    $subscriptionException->getMessage()
+                )
+            );
+        }
+    }
+
+    /**
+     * Cancel the open invoices, the items and the order, and save the order, see cancelOrder()
+     *
+     * The coupon usage is updated by cancelOrder() after the commit.
+     *
+     * @param \Magento\Sales\Model\Order $order
+     * @param string $reasonMessage
+     * @return void
+     */
+    private function saveCanceledOrder($order, $reasonMessage)
+    {
         // Cancel unpaid invoices first. This takes the invoiced quantities and totals off the order; items that
         // still count as invoiced are not canceled below and their inventory reservations are not released.
         // Invoice::cancel() sets the order to processing, so it has to run before the order is set to canceled.
@@ -945,20 +1036,9 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
         }
         $order->getPayment()->setIsTransactionClosed(true);
 
-        // decrement coupon usages if applicable
-        $this->updateCouponUsages->execute($order, false);
-
-        if (!$reasonMessage) {
-            $reasonMessage = __('Something went wrong. Choose another payment method for checkout and try again.');
-        }
-
         $order->addStatusHistoryComment($reasonMessage);
 
         $order->save();
-
-        if ($this->subscriptionManager->hasSubscription($quote)) {
-            $this->subscriptionManager->cancel($order);
-        }
     }
 
     /**
@@ -1056,7 +1136,26 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
                 $this->closeChargePermission($amazonSessionId, $order, $e);
                 $session = $this->getAmazonSession($amazonSessionId);
                 $cancelledMessage = $this->getCanceledMessage($session);
-                $this->cancelOrder($order, $quote, $cancelledMessage);
+                try {
+                    $this->cancelOrder($order, $quote, $cancelledMessage);
+                } catch (\Throwable $cancelException) {
+                    // The order stays in payment review and nothing cancels it later: the session at Amazon may be
+                    // completed already. The buyer gets the cart back, the admin is told to cancel the order by hand.
+                    $this->logger->error(
+                        'Unable to cancel Order #' . $order->getIncrementId() . ' after its checkout failed: '
+                        . $cancelException->getMessage()
+                    );
+                    $this->notifyAdmin(
+                        __('Order not canceled'),
+                        __(
+                            'The checkout of Order #%1 failed and the order could not be canceled. Cancel it, and its'
+                            . ' subscription if it has one, by hand, and make sure that its charge permission at'
+                            . ' Amazon Pay is closed. Error: %2',
+                            $order->getIncrementId(),
+                            $cancelException->getMessage()
+                        )
+                    );
+                }
                 $this->magentoCheckoutSession->restoreQuote();
             }
 
