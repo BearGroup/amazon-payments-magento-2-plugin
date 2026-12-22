@@ -1350,20 +1350,27 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
             $chargeId = $amazonCompleteCheckoutResult['chargeId'];
             $transaction = $this->getTransaction($amazonCompleteCheckoutResult['checkoutSessionId']);
             $completeCheckoutStatus = $amazonCompleteCheckoutResult['status'] ?? '404';
+            $isCaptureUnconfirmed = false;
 
             if ($completeCheckoutStatus != '202' &&
                 $this->amazonConfig->getPaymentAction() == PaymentAction::AUTHORIZE_AND_CAPTURE) {
                 // capture on Amazon Pay
-                $this->amazonAdapter->captureCharge(
+                $captureResult = $this->amazonAdapter->captureCharge(
                     $order->getStoreId(),
                     $chargeId,
                     $order->getGrandTotal(),
                     $order->getOrderCurrencyCode()
                 );
-                $this->setProcessing($payment, false);
-                // capture and invoice on the Magento side
-                if ($this->amazonConfig->getAuthorizationMode() == AuthorizationMode::SYNC) {
-                    $this->asyncCharge->capture($order, $chargeId, $order->getGrandTotal());
+                $isImmediate = $this->amazonConfig->getAuthorizationMode() == AuthorizationMode::SYNC;
+                // an error response is returned without a charge state
+                $isCaptureUnconfirmed = $isImmediate
+                    && ($captureResult['statusDetails']['state'] ?? '') != 'Captured';
+                if (!$isCaptureUnconfirmed) {
+                    $this->setProcessing($payment, false);
+                    // capture and invoice on the Magento side
+                    if ($isImmediate) {
+                        $this->asyncCharge->capture($order, $chargeId, $order->getGrandTotal());
+                    }
                 }
             }
             $amazonCharge = $this->amazonAdapter->getCharge($order->getStoreId(), $chargeId);
@@ -1377,6 +1384,12 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
             );
 
             $chargeState = $amazonCharge['statusDetails']['state'];
+
+            if ($isCaptureUnconfirmed) {
+                $this->handleUnconfirmedCapture($chargeState, $chargeId, $order, $transaction);
+                // nothing left to do in the switch below
+                $chargeState = null;
+            }
 
             switch ($chargeState) {
                 case 'AuthorizationInitiated':
@@ -1436,6 +1449,45 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
                 self::GENERIC_COMPLETE_CHECKOUT_ERROR_MESSAGE,
                 $logEntryDetails
             );
+        }
+    }
+
+    /**
+     * Update the order from the current charge state when the capture response did not confirm the capture
+     *
+     * The invoice is created only for a captured charge. A charge without a final state is queued, so that the async
+     * process or the IPN checks it again.
+     *
+     * @param string $chargeState
+     * @param string $chargeId
+     * @param OrderInterface $order
+     * @param Transaction $transaction
+     * @return void
+     * @throws \Magento\Framework\Exception\LocalizedException
+     */
+    private function handleUnconfirmedCapture($chargeState, $chargeId, $order, $transaction)
+    {
+        $payment = $order->getPayment();
+
+        switch ($chargeState) {
+            case 'Captured':
+                $payment->setIsTransactionClosed(true);
+                $transaction->setIsClosed(true);
+                $this->setProcessing($payment, false);
+                $this->asyncCharge->capture($order, $chargeId, $order->getGrandTotal());
+                break;
+            case 'Declined':
+            case 'Canceled':
+                // the caller cancels the order and restores the quote
+                throw new \Magento\Framework\Exception\LocalizedException(
+                    __('The Amazon Pay charge was not captured. Charge state: %1', $chargeState)
+                );
+            default:
+                $payment->setIsTransactionClosed(false);
+                $this->setPending($payment);
+                $transaction->setIsClosed(false);
+                $this->asyncManagement->queuePendingAuthorization($chargeId);
+                break;
         }
     }
 
