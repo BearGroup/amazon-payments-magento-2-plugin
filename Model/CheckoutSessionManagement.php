@@ -1358,7 +1358,8 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
                     $order->getStoreId(),
                     $chargeId,
                     $order->getGrandTotal(),
-                    $order->getOrderCurrencyCode()
+                    $order->getOrderCurrencyCode(),
+                    ['x-amz-pay-simulation-code' => 'AmazonRejected']
                 );
                 $this->setProcessing($payment, false);
                 // capture and invoice on the Magento side
