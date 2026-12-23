@@ -253,6 +253,12 @@
                             </depends>
                             <frontend_model>Amazon\Pay\Block\Adminhtml\System\Config\Form\DeveloperLogs</frontend_model>
                         </field>
+                        <field id="sandbox_simulate_declined_capture" translate="label comment" type="select" sortOrder="12" showInDefault="1" showInWebsite="1" showInStore="1">
+                            <label>Simulate Declined Capture (Sandbox)</label>
+                            <comment><![CDATA[For testing only. When enabled, Amazon Pay declines the capture made at checkout if Payment is set to "Charge when order is placed". Has no effect outside of sandbox mode.]]></comment>
+                            <source_model>Amazon\Pay\Model\Config\Source\EnabledDisabled</source_model>
+                            <config_path>payment/amazon_payment_v2/sandbox_simulate_declined_capture</config_path>
+                        </field>
                         <field id="checkout_review_return_url" translate="label comment" type="text" sortOrder="18" showInDefault="1" showInWebsite="1" showInStore="1">
                             <label>Amazon checkout review return URL</label>
                             <comment><![CDATA[<strong>Only change this value if required. Improper modifications can break the integration. After your customer chose their payment method and delivery address, they will be redirected to this URL. Don't enter a leading slash.]]></comment>

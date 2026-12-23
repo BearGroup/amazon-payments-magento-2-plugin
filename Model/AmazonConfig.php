@@ -808,6 +808,22 @@ class AmazonConfig
     }
 
     /**
+     * True if a declined capture is simulated at checkout. Applies in sandbox mode only.
+     *
+     * @param string $scope
+     * @param int|string $scopeCode
+     * @return bool
+     */
+    public function isDeclinedCaptureSimulated($scope = ScopeInterface::SCOPE_STORE, $scopeCode = null)
+    {
+        return $this->isSandboxEnabled($scope, $scopeCode) && $this->scopeConfig->isSetFlag(
+            'payment/amazon_payment_v2/sandbox_simulate_declined_capture',
+            $scope,
+            $scopeCode
+        );
+    }
+
+    /**
      * True if button is configured to display in minicart
      *
      * @param string $scope

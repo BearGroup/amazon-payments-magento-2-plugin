@@ -46,6 +46,7 @@ use Magento\Framework\App\ObjectManager;
 use Magento\Framework\Exception\EmailNotConfirmedException;
 use Magento\Framework\Exception\InvalidEmailOrPasswordException;
 use Magento\Framework\Exception\State\UserLockedException;
+use Magento\Store\Model\ScopeInterface;
 
 class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManagementInterface
 {
@@ -1353,13 +1354,17 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
 
             if ($completeCheckoutStatus != '202' &&
                 $this->amazonConfig->getPaymentAction() == PaymentAction::AUTHORIZE_AND_CAPTURE) {
+                $captureHeaders = $this->amazonConfig->isDeclinedCaptureSimulated(
+                    ScopeInterface::SCOPE_STORE,
+                    $order->getStoreId()
+                ) ? ['x-amz-pay-simulation-code' => 'AmazonRejected'] : [];
                 // capture on Amazon Pay
                 $this->amazonAdapter->captureCharge(
                     $order->getStoreId(),
                     $chargeId,
                     $order->getGrandTotal(),
                     $order->getOrderCurrencyCode(),
-                    ['x-amz-pay-simulation-code' => 'AmazonRejected']
+                    $captureHeaders
                 );
                 $this->setProcessing($payment, false);
                 // capture and invoice on the Magento side
