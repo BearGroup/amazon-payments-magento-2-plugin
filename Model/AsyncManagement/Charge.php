@@ -23,6 +23,7 @@ use Magento\Sales\Api\Data\OrderInterface;
 use Magento\Sales\Model\Order;
 use Magento\Sales\Model\Order\Invoice;
 use Magento\Framework\Event\ManagerInterface;
+use Magento\Store\Model\ScopeInterface;
 
 class Charge extends AbstractOperation
 {
@@ -155,8 +156,12 @@ class Charge extends AbstractOperation
             // Compare Charge State with Order State
             if (isset($charge['statusDetails'])) {
                 $state = $charge['statusDetails']['state'];
-                if ($this->amazonConfig->getPaymentAction() == PaymentAction::AUTHORIZE_AND_CAPTURE &&
-                    $state == 'Authorized') {
+                // the async process has no current store, so read the setting of the order's store
+                $isCaptureRequired = $this->amazonConfig->getPaymentAction(
+                    ScopeInterface::SCOPE_STORE,
+                    $order->getStoreId()
+                ) == PaymentAction::AUTHORIZE_AND_CAPTURE;
+                if ($isCaptureRequired && $state == 'Authorized') {
                     $this->amazonAdapter->captureCharge(
                         $order->getStoreId(),
                         $chargeId,
@@ -175,11 +180,25 @@ class Charge extends AbstractOperation
                         $complete = true;
                         break;
                     case 'Canceled':
-                        $this->setProcessing($order);
-                        $this->cancel($order, $charge['statusDetails']);
+                        if ($this->isFinished($order)) {
+                            $this->asyncLogger->info(
+                                'Charge canceled, Order #' . $order->getIncrementId() . ' is already '
+                                . $order->getState()
+                            );
+                        } else {
+                            // an order in payment review, or with all items invoiced, can't be canceled
+                            $this->setProcessing($order);
+                            $this->cancelUnpaidInvoice($order, $chargeId);
+                            $this->cancel($order, $charge['statusDetails']);
+                        }
                         $complete = true;
                         break;
                     case 'Authorized':
+                        if ($isCaptureRequired) {
+                            // still not captured: leave the order as it is, so that the next run tries again
+                            $this->asyncLogger->info('Capture pending for Order #' . $order->getIncrementId());
+                            break;
+                        }
                         $this->authorize($order, $chargeId);
                         $complete = true;
                         break;
@@ -260,11 +279,59 @@ class Charge extends AbstractOperation
     public function cancel($order, $detail)
     {
         if (!$order->isCanceled()) {
-            $order->addStatusHistoryComment($detail['reasonCode'] . ' - ' . $detail['reasonDescription']);
             $order->cancel();
+            $order->addStatusHistoryComment($detail['reasonCode'] . ' - ' . $detail['reasonDescription']);
             $order->save();
-            $this->asyncLogger->info('Canceled Order #' . $order->getIncrementId());
+            $this->asyncLogger->info(
+                $order->isCanceled()
+                    ? 'Canceled Order #' . $order->getIncrementId()
+                    : 'Charge canceled, but Order #' . $order->getIncrementId() . ' is in state ' . $order->getState()
+            );
         }
+    }
+
+    /**
+     * Whether the order is canceled, closed or complete
+     *
+     * @param \Magento\Sales\Model\Order $order
+     * @return bool
+     */
+    private function isFinished($order)
+    {
+        return in_array($order->getState(), [Order::STATE_CANCELED, Order::STATE_CLOSED, Order::STATE_COMPLETE]);
+    }
+
+    /**
+     * Cancel the unpaid invoice of a canceled charge
+     *
+     * Only if nothing is shipped and the order has no other active invoice. The invoice is saved with the order.
+     *
+     * @param \Magento\Sales\Model\Order $order
+     * @param string $chargeId
+     * @return void
+     */
+    private function cancelUnpaidInvoice($order, $chargeId)
+    {
+        $invoices = [];
+        foreach ($order->getInvoiceCollection() as $invoice) {
+            if ($invoice->getState() != Invoice::STATE_CANCELED) {
+                $invoices[] = $invoice;
+            }
+        }
+
+        if (count($invoices) != 1 || !$invoices[0]->canCancel() || $order->hasShipments()) {
+            return;
+        }
+
+        // the invoice has the checkout session ID, or no ID, until it is linked to a charge
+        $transactionId = (string) $invoices[0]->getTransactionId();
+        if (preg_match('/^[A-Z]\d{2}-\d{7}-\d{7}-[A-Z]\d{6}/', $transactionId)
+            && strpos($transactionId, $chargeId) !== 0) {
+            return;
+        }
+
+        $invoices[0]->cancel();
+        $order->addRelatedObject($invoices[0]);
     }
 
     /**

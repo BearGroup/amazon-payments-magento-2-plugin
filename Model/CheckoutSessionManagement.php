@@ -1343,6 +1343,12 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
      */
     private function handlePayment($amazonSessionId, $amazonCheckoutResult, $order, $quote)
     {
+        // true once Amazon confirms the capture
+        $isCaptured = false;
+        // once the capture is requested, only a declined or canceled charge cancels the order
+        $isCaptureRequested = false;
+        $chargeState = null;
+
         try {
             // $amazonCheckoutResult holds success flag and actual result from api call
             $amazonCompleteCheckoutResult = $amazonCheckoutResult['amazonCompleteCheckoutResult'];
@@ -1350,35 +1356,62 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
             $chargeId = $amazonCompleteCheckoutResult['chargeId'];
             $transaction = $this->getTransaction($amazonCompleteCheckoutResult['checkoutSessionId']);
             $completeCheckoutStatus = $amazonCompleteCheckoutResult['status'] ?? '404';
+            $isCaptureRequired = $this->amazonConfig->getPaymentAction() == PaymentAction::AUTHORIZE_AND_CAPTURE;
+            // stays true until the capture response confirms the capture
+            $isCaptureUnconfirmed = $isCaptureRequired;
 
-            if ($completeCheckoutStatus != '202' &&
-                $this->amazonConfig->getPaymentAction() == PaymentAction::AUTHORIZE_AND_CAPTURE) {
+            // saved together with the $payment by the steps below
+            $payment->setAdditionalInformation(
+                'charge_permission_id',
+                $amazonCompleteCheckoutResult['chargePermissionId']
+            );
+
+            if ($completeCheckoutStatus != '202' && $isCaptureRequired) {
                 // capture on Amazon Pay
-                $this->amazonAdapter->captureCharge(
-                    $order->getStoreId(),
-                    $chargeId,
-                    $order->getGrandTotal(),
-                    $order->getOrderCurrencyCode()
-                );
-                $this->setProcessing($payment, false);
-                // capture and invoice on the Magento side
-                if ($this->amazonConfig->getAuthorizationMode() == AuthorizationMode::SYNC) {
-                    $this->asyncCharge->capture($order, $chargeId, $order->getGrandTotal());
+                $isCaptureRequested = true;
+                $captureResult = $this->requestCapture($order, $chargeId);
+                // an error response is returned without a charge state
+                $isCaptured = ($captureResult['statusDetails']['state'] ?? '') === 'Captured';
+                $isCaptureUnconfirmed = !$isCaptured;
+                if ($isCaptured) {
+                    $this->setProcessing($payment, false);
+                    // capture and invoice on the Magento side
+                    if ($this->amazonConfig->getAuthorizationMode() == AuthorizationMode::SYNC) {
+                        $this->asyncCharge->capture($order, $chargeId, $order->getGrandTotal());
+                    }
                 }
             }
-            $amazonCharge = $this->amazonAdapter->getCharge($order->getStoreId(), $chargeId);
+            // the response of a confirmed capture is the current charge
+            $amazonCharge = $isCaptured
+                ? $captureResult
+                : $this->getCurrentCharge($order, $chargeId, $isCaptureRequested);
+            $chargeState = $amazonCharge['statusDetails']['state'] ?? null;
+            $isCaptured = $chargeState === 'Captured';
 
             // @TODO: for recurring, the order incremenet ID needs to be updated on the charge
             //Send merchantReferenceId to Amazon
-            $this->amazonAdapter->updateChargePermission(
-                $order->getStoreId(),
-                $amazonCharge['chargePermissionId'],
-                ['merchantReferenceId' => $order->getIncrementId()]
-            );
+            try {
+                $this->amazonAdapter->updateChargePermission(
+                    $order->getStoreId(),
+                    $amazonCharge['chargePermissionId'] ?? $amazonCompleteCheckoutResult['chargePermissionId'],
+                    ['merchantReferenceId' => $order->getIncrementId()]
+                );
+            } catch (\Exception $e) {
+                if (!$isCaptured && !$isCaptureRequested) {
+                    throw $e;
+                }
+                $this->logger->error(
+                    'Unable to update the charge permission of Order #' . $order->getIncrementId()
+                    . ' Error: ' . $e->getMessage()
+                );
+            }
 
-            $chargeState = $amazonCharge['statusDetails']['state'];
+            if ($isCaptureUnconfirmed) {
+                $this->handleUnconfirmedCapture($chargeState, $chargeId, $order, $transaction);
+            }
 
-            switch ($chargeState) {
+            // an unconfirmed capture is already handled above
+            switch ($isCaptureUnconfirmed ? null : $chargeState) {
                 case 'AuthorizationInitiated':
                     $payment->setIsTransactionClosed(false);
                     $this->setPending($payment);
@@ -1403,12 +1436,6 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
                     break;
             }
 
-            // relies on updateTransactionId to save the $payment
-            $payment->setAdditionalInformation(
-                'charge_permission_id',
-                $amazonCompleteCheckoutResult['chargePermissionId']
-            );
-
             $this->updateTransactionId($chargeId, $payment, $transaction);
             $this->updateVaultToken(
                 $amazonSessionId,
@@ -1418,6 +1445,21 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
             );
             return ['success'=>true];
         } catch (\Exception $e) {
+            if ($isCaptured || ($isCaptureRequested && !in_array($chargeState, ['Declined', 'Canceled'], true))) {
+                $this->logger->error(
+                    'Unable to finish Order #' . $order->getIncrementId() . ' after the capture request.'
+                    . ' chargeId: ' . $chargeId . ' Error: ' . $e->getMessage()
+                );
+                $this->queueOrderCharge($chargeId, $order, $transaction);
+                $this->updateOrderToken(
+                    $amazonSessionId,
+                    $amazonCompleteCheckoutResult['chargePermissionId'] ?? null,
+                    $quote,
+                    $order
+                );
+                return ['success'=>true];
+            }
+
             $this->closeChargePermission($amazonSessionId, $order, $e);
 
             $session = $this->amazonAdapter->getCheckoutSession(
@@ -1435,6 +1477,159 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
             return $this->handleCompleteCheckoutSessionError(
                 self::GENERIC_COMPLETE_CHECKOUT_ERROR_MESSAGE,
                 $logEntryDetails
+            );
+        }
+    }
+
+    /**
+     * Request the capture of the order total
+     *
+     * @param OrderInterface $order
+     * @param string $chargeId
+     * @return array the response, or an empty array if there was none
+     */
+    private function requestCapture($order, $chargeId)
+    {
+        try {
+            return $this->amazonAdapter->captureCharge(
+                $order->getStoreId(),
+                $chargeId,
+                $order->getGrandTotal(),
+                $order->getOrderCurrencyCode()
+            );
+        } catch (\Exception $e) {
+            $this->logger->error(
+                'No capture response for Order #' . $order->getIncrementId()
+                . ' chargeId: ' . $chargeId . ' Error: ' . $e->getMessage()
+            );
+            return [];
+        }
+    }
+
+    /**
+     * Get the current charge
+     *
+     * @param OrderInterface $order
+     * @param string $chargeId
+     * @param bool $isCaptureRequested
+     * @return array the charge, or an empty array if its state is not available after a capture request
+     * @throws \Exception if the state is not available and no capture was requested
+     */
+    private function getCurrentCharge($order, $chargeId, $isCaptureRequested)
+    {
+        try {
+            $charge = $this->amazonAdapter->getCharge($order->getStoreId(), $chargeId);
+            if (!isset($charge['statusDetails']['state'])) {
+                throw new \Magento\Framework\Exception\LocalizedException(
+                    __('The Amazon Pay charge state is not available.')
+                );
+            }
+            return $charge;
+        } catch (\Exception $e) {
+            if (!$isCaptureRequested) {
+                throw $e;
+            }
+            $this->logger->error(
+                'Unable to get the charge state of Order #' . $order->getIncrementId()
+                . ' chargeId: ' . $chargeId . ' Error: ' . $e->getMessage()
+            );
+            return [];
+        }
+    }
+
+    /**
+     * Update the order from the current charge state when a required capture is not confirmed yet
+     *
+     * The invoice is created only for a captured charge. A charge without a final state is queued, so that the async
+     * process or the IPN checks it again.
+     *
+     * @param string|null $chargeState
+     * @param string $chargeId
+     * @param OrderInterface $order
+     * @param Transaction $transaction
+     * @return void
+     * @throws \Magento\Framework\Exception\LocalizedException
+     */
+    private function handleUnconfirmedCapture($chargeState, $chargeId, $order, $transaction)
+    {
+        $payment = $order->getPayment();
+
+        switch ($chargeState) {
+            case 'Captured':
+                $payment->setIsTransactionClosed(true);
+                $transaction->setIsClosed(true);
+                $this->setProcessing($payment, false);
+                $this->asyncCharge->capture($order, $chargeId, $order->getGrandTotal());
+                break;
+            case 'Declined':
+            case 'Canceled':
+                // the caller cancels the order and restores the quote
+                throw new \Magento\Framework\Exception\LocalizedException(
+                    __('The Amazon Pay charge was not captured. Charge state: %1', $chargeState)
+                );
+            default:
+                $payment->setIsTransactionClosed(false);
+                $this->setPending($payment);
+                $transaction->setIsClosed(false);
+                $this->asyncManagement->queuePendingAuthorization($chargeId);
+                break;
+        }
+    }
+
+    /**
+     * Keep the order when a step after the capture request failed
+     *
+     * The charge is queued, so that the async process or the IPN updates the order from its state. Both find the order
+     * by the charge ID of its transaction. The order itself is not saved here, because the failed step may have left it
+     * partly updated. A failed save is logged, so that the checkout can finish.
+     *
+     * @param string $chargeId
+     * @param OrderInterface $order
+     * @param Transaction $transaction
+     * @return void
+     */
+    private function queueOrderCharge($chargeId, $order, $transaction)
+    {
+        try {
+            $transaction->setTxnId($chargeId);
+            $this->transactionRepository->save($transaction);
+        } catch (\Exception $e) {
+            $this->logger->error(
+                'Unable to save the charge ID of Order #' . $order->getIncrementId() . ' Error: ' . $e->getMessage()
+            );
+        }
+
+        try {
+            $this->asyncManagement->queuePendingAuthorization($chargeId);
+        } catch (\Exception $e) {
+            $this->logger->error(
+                'Unable to queue the charge of Order #' . $order->getIncrementId() . ' Error: ' . $e->getMessage()
+            );
+        }
+    }
+
+    /**
+     * Update the vault token when a step after the capture request failed
+     *
+     * The async process does not update the token. A failed update is logged, so that the checkout can finish.
+     *
+     * @param string $amazonSessionId
+     * @param string|null $chargePermissionId
+     * @param CartInterface $quote
+     * @param OrderInterface $order
+     * @return void
+     */
+    private function updateOrderToken($amazonSessionId, $chargePermissionId, $quote, $order)
+    {
+        if (!$chargePermissionId) {
+            return;
+        }
+
+        try {
+            $this->updateVaultToken($amazonSessionId, $chargePermissionId, $quote, $order);
+        } catch (\Exception $e) {
+            $this->logger->error(
+                'Unable to update the vault token of Order #' . $order->getIncrementId() . ' Error: ' . $e->getMessage()
             );
         }
     }
