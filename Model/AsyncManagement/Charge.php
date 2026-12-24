@@ -23,6 +23,7 @@ use Magento\Sales\Api\Data\OrderInterface;
 use Magento\Sales\Model\Order;
 use Magento\Sales\Model\Order\Invoice;
 use Magento\Framework\Event\ManagerInterface;
+use Magento\Store\Model\ScopeInterface;
 
 class Charge extends AbstractOperation
 {
@@ -155,8 +156,12 @@ class Charge extends AbstractOperation
             // Compare Charge State with Order State
             if (isset($charge['statusDetails'])) {
                 $state = $charge['statusDetails']['state'];
-                if ($this->amazonConfig->getPaymentAction() == PaymentAction::AUTHORIZE_AND_CAPTURE &&
-                    $state == 'Authorized') {
+                // the async process has no current store, so read the setting of the order's store
+                $isCaptureRequired = $this->amazonConfig->getPaymentAction(
+                    ScopeInterface::SCOPE_STORE,
+                    $order->getStoreId()
+                ) == PaymentAction::AUTHORIZE_AND_CAPTURE;
+                if ($isCaptureRequired && $state == 'Authorized') {
                     $this->amazonAdapter->captureCharge(
                         $order->getStoreId(),
                         $chargeId,
@@ -180,6 +185,11 @@ class Charge extends AbstractOperation
                         $complete = true;
                         break;
                     case 'Authorized':
+                        if ($isCaptureRequired) {
+                            // still not captured: leave the order as it is, so that the next run tries again
+                            $this->asyncLogger->info('Capture pending for Order #' . $order->getIncrementId());
+                            break;
+                        }
                         $this->authorize($order, $chargeId);
                         $complete = true;
                         break;
