@@ -148,6 +148,8 @@ abstract class AbstractOperation
     {
         $transactionId = $order->getPayment()->getLastTransId();
         $transaction = $this->getTransaction($transactionId);
-        $transaction->setIsClosed(true)->save();
+        if ($transaction) {
+            $transaction->setIsClosed(true)->save();
+        }
     }
 }
