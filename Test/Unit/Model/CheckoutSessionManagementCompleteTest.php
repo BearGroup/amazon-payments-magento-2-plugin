@@ -30,6 +30,7 @@ use Magento\Framework\Exception\AlreadyExistsException;
 use Magento\Framework\Lock\LockManagerInterface;
 use Magento\Framework\Phrase;
 use Magento\Framework\Phrase\Renderer\Translate;
+use Magento\Quote\Api\CartManagementInterface;
 use Magento\Quote\Api\CartRepositoryInterface;
 use Magento\Quote\Model\Quote;
 use Magento\Sales\Api\OrderPaymentRepositoryInterface;
@@ -55,6 +56,8 @@ class CheckoutSessionManagementCompleteTest extends TestCase
     private const CHARGE_PERMISSION_ID = 'S00-0000000-0000000';
     private const ORDER_ID = 10;
     private const INCREMENT_ID = '000000010';
+    private const PENDING_MESSAGE = 'Amazon Pay is still processing your payment. '
+        . 'Please check your orders or contact us before you place the order again.';
 
     /** @var CheckoutSessionManagement */
     private $management;
@@ -89,11 +92,25 @@ class CheckoutSessionManagementCompleteTest extends TestCase
     /** @var string */
     private $orderState = Order::STATE_PAYMENT_REVIEW;
 
+    /** @var string */
+    private $orderStatus = Order::STATE_PAYMENT_REVIEW;
+
     /** @var string|null */
     private $filteredTxnId;
 
+    /** @var OrderRepositoryInterface|MockObject */
+    private $orderRepository;
+
+    /** @var CartManagementInterface|MockObject */
+    private $cartManagement;
+
+    /** @var AmazonConfig|MockObject */
+    private $amazonConfig;
+
     protected function setUp(): void
     {
+        $this->cartManagement = $this->createMock(CartManagementInterface::class);
+        $this->amazonConfig = $this->createMock(AmazonConfig::class);
         $this->adapter = $this->createMock(AmazonPayAdapter::class);
         $this->lockManager = $this->createMock(LockManagerInterface::class);
         $this->asyncManagement = $this->createMock(AsyncManagement::class);
@@ -113,14 +130,26 @@ class CheckoutSessionManagementCompleteTest extends TestCase
             return $this->orderState;
         });
         $this->order->method('getAllItems')->willReturn([]);
-        $this->order->method('getInvoiceCollection')->willReturn([]);
+        $this->order->method('getInvoiceCollection')->willReturnCallback(function () {
+            $invoices = $this->createMock(\Magento\Sales\Model\ResourceModel\Order\Invoice\Collection::class);
+            $invoices->method('getItems')->willReturn([]);
+            $invoices->method('getIterator')->willReturn(new \ArrayIterator([]));
+            return $invoices;
+        });
+        $this->order->method('getConfig')->willReturn($this->createMock(\Magento\Sales\Model\Order\Config::class));
         $this->order->method('setState')->willReturnCallback(function ($state) {
             $this->orderState = $state;
             return $this->order;
         });
-        $this->order->method('setStatus')->willReturnSelf();
-        $orderRepository = $this->createMock(OrderRepositoryInterface::class);
-        $orderRepository->method('get')->with(self::ORDER_ID)->willReturn($this->order);
+        $this->order->method('setStatus')->willReturnCallback(function ($status) {
+            $this->orderStatus = $status;
+            return $this->order;
+        });
+        $this->order->method('getStatus')->willReturnCallback(function () {
+            return $this->orderStatus;
+        });
+        $this->orderRepository = $this->createMock(OrderRepositoryInterface::class);
+        $this->orderRepository->method('get')->with(self::ORDER_ID)->willReturn($this->order);
 
         $this->transaction = $this->createMock(Transaction::class);
         $this->transaction->method('getOrderId')->willReturn(self::ORDER_ID);
@@ -162,10 +191,11 @@ class CheckoutSessionManagementCompleteTest extends TestCase
         $this->setProperties([
             'lockManager' => $this->lockManager,
             'amazonAdapter' => $this->adapter,
-            'amazonConfig' => $this->createMock(AmazonConfig::class),
+            'amazonConfig' => $this->amazonConfig,
             'asyncManagement' => $this->asyncManagement,
             'asyncCharge' => $this->createMock(AsyncCharge::class),
-            'orderRepository' => $orderRepository,
+            'orderRepository' => $this->orderRepository,
+            'cartManagement' => $this->cartManagement,
             'transactionRepository' => $transactionRepository,
             'searchCriteriaBuilder' => $criteriaBuilder,
             'paymentRepository' => $this->paymentRepository,
@@ -186,7 +216,94 @@ class CheckoutSessionManagementCompleteTest extends TestCase
         $this->adapter->expects($this->never())->method($this->anything());
         $this->expectOrderIsKept();
 
-        $this->assertFalse($this->management->completeCheckoutSession(self::SESSION_ID)['success']);
+        $this->assertPending($this->management->completeCheckoutSession(self::SESSION_ID));
+    }
+
+    public function testOrderOfTheSessionIsUsedWhenACartIsGiven()
+    {
+        $this->lockManager->method('lock')->willReturn(true);
+        $this->answerComplete(422, 'Completed');
+        $this->cartManagement->expects($this->never())->method('placeOrder');
+        $this->asyncManagement->expects($this->once())->method('queuePendingAuthorization')->with(self::CHARGE_ID);
+
+        $result = $this->management->completeCheckoutSession(self::SESSION_ID, '5');
+        $this->assertTrue($result['success']);
+        $this->assertSame(self::ORDER_ID, $result['order_id']);
+    }
+
+    public function testUnpaidOrderIsInPaymentReviewWhenTheChargeCannotBeQueued()
+    {
+        $this->orderState = Order::STATE_PROCESSING;
+        $this->lockManager->method('lock')->willReturn(true);
+        $this->answerComplete(422, 'Completed');
+        $this->asyncManagement->method('queuePendingAuthorization')->willThrowException(new \RuntimeException('db'));
+
+        $this->assertTrue($this->management->completeCheckoutSession(self::SESSION_ID)['success']);
+        $this->assertSame(Order::STATE_PAYMENT_REVIEW, $this->orderState);
+    }
+
+    public function testCustomStatusIsReplacedWhenTheResultIsNotKnown()
+    {
+        $this->orderStatus = 'custom_review';
+        $this->lockManager->method('lock')->willReturn(true);
+        $this->answerComplete(503, 'Open');
+
+        $this->assertPending($this->management->completeCheckoutSession(self::SESSION_ID));
+        $this->assertSame(Order::STATE_PAYMENT_REVIEW, $this->orderStatus);
+    }
+
+    public function testOrderIsNotCanceledWhenPaymentReviewCannotBeSaved()
+    {
+        $this->orderState = Order::STATE_PROCESSING;
+        $this->lockManager->method('lock')->willReturn(true);
+        $this->adapter->method('completeCheckoutSession')->willReturn(['status' => 503]);
+        $this->adapter->method('getCheckoutSession')->willReturn($this->session('Open'));
+        $this->orderRepository->method('save')->willThrowException(new \RuntimeException('deadlock'));
+        $this->order->expects($this->never())->method('save');
+        $this->adapter->expects($this->never())->method('closeChargePermission');
+
+        $this->assertPending($this->management->completeCheckoutSession(self::SESSION_ID));
+    }
+
+    public function testPaymentSettingsAreReadForTheStoreOfTheOrder()
+    {
+        $this->lockManager->method('lock')->willReturn(true);
+        $this->adapter->method('completeCheckoutSession')->willReturn($this->session('Completed'));
+        $this->adapter->method('getCharge')->willReturn([
+            'chargePermissionId' => self::CHARGE_PERMISSION_ID,
+            'statusDetails' => ['state' => 'Authorized'],
+        ]);
+        $this->amazonConfig->expects($this->atLeastOnce())->method('getPaymentAction')->with('store', 1);
+        $this->amazonConfig->expects($this->atLeastOnce())->method('getAuthorizationMode')->with('store', 1);
+        $this->amazonConfig->expects($this->atLeastOnce())->method('isVaultEnabled')->with('store', 1);
+
+        $result = $this->management->completeCheckoutSession(self::SESSION_ID, null, self::ORDER_ID);
+        $this->assertTrue($result['success']);
+    }
+
+    /**
+     * @dataProvider lockFailureProvider
+     */
+    #[DataProvider('lockFailureProvider')]
+    public function testNothingIsChangedWhenTheLockFails($storedTxnId, $orderId, $message)
+    {
+        $this->storedTxnId = $storedTxnId;
+        $this->lockManager->method('lock')->willThrowException(new \RuntimeException('lock storage'));
+        $this->lockManager->expects($this->never())->method('unlock');
+        $this->adapter->expects($this->never())->method($this->anything());
+        $this->expectOrderIsKept();
+
+        $result = $this->management->completeCheckoutSession(self::SESSION_ID, null, $orderId);
+        $this->assertSame(['success' => false, 'message' => $message], $result);
+    }
+
+    public static function lockFailureProvider(): array
+    {
+        return [
+            'placed order' => [self::SESSION_ID, null, self::PENDING_MESSAGE],
+            'known order ID' => [null, self::ORDER_ID, self::PENDING_MESSAGE],
+            'no order yet' => [null, null, 'Unable to complete Amazon Pay checkout.'],
+        ];
     }
 
     public function testLockIsReleasedWhenTheCompletionThrows()
@@ -267,6 +384,7 @@ class CheckoutSessionManagementCompleteTest extends TestCase
         $this->expectOrderIsKept();
 
         $this->assertTrue($this->management->completeCheckoutSession(self::SESSION_ID)['success']);
+        $this->assertSame(self::SESSION_ID, $this->storedTxnId);
     }
 
     /**
@@ -282,8 +400,127 @@ class CheckoutSessionManagementCompleteTest extends TestCase
         $this->order->expects($this->never())->method('save');
         $this->adapter->expects($this->never())->method('closeChargePermission');
 
-        $this->assertFalse($this->management->completeCheckoutSession(self::SESSION_ID)['success']);
+        $this->assertPending($this->management->completeCheckoutSession(self::SESSION_ID));
         $this->assertSame(Order::STATE_PAYMENT_REVIEW, $this->orderState);
+    }
+
+    /**
+     * @dataProvider unknownResultProvider
+     */
+    #[DataProvider('unknownResultProvider')]
+    public function testOrderIsInPaymentReviewWhenTheResultOfAnOpenSessionIsNotKnown($complete)
+    {
+        $this->orderState = Order::STATE_PROCESSING;
+        $this->lockManager->method('lock')->willReturn(true);
+        $this->adapter->method('completeCheckoutSession')->willReturnCallback($complete);
+        $this->adapter->method('getCheckoutSession')->willReturn($this->session('Open'));
+        $this->order->expects($this->never())->method('save');
+        $this->adapter->expects($this->never())->method('closeChargePermission');
+        $this->checkoutSession->expects($this->never())->method('restoreQuote');
+
+        $this->assertPending($this->management->completeCheckoutSession(self::SESSION_ID));
+        $this->assertSame(Order::STATE_PAYMENT_REVIEW, $this->orderState);
+    }
+
+    public static function unknownResultProvider(): array
+    {
+        $cases = [
+            'no response' => [function () {
+                throw new \RuntimeException('timeout');
+            }],
+            'empty response' => [function () {
+                return [];
+            }],
+        ];
+        foreach ([0, 408, 425, 429, 500, 503, 504] as $status) {
+            $cases['status ' . $status] = [function () use ($status) {
+                return ['status' => $status];
+            }];
+        }
+        return $cases;
+    }
+
+    public function testCanceledSessionIsFinalWithoutAResponse()
+    {
+        $this->lockManager->method('lock')->willReturn(true);
+        $this->adapter->method('completeCheckoutSession')->willThrowException(new \RuntimeException('timeout'));
+        $this->adapter->method('getCheckoutSession')->willReturn($this->session('Canceled'));
+
+        $this->assertFalse($this->management->completeCheckoutSession(self::SESSION_ID)['success']);
+        $this->assertSame(Order::STATE_CANCELED, $this->orderState);
+    }
+
+    /**
+     * @dataProvider recoverLockProvider
+     */
+    #[DataProvider('recoverLockProvider')]
+    public function testCompletedSessionIsRecovered($lock, $unlocks)
+    {
+        $this->lockManager->method('lock')->willReturnCallback($lock);
+        $this->lockManager->expects($this->exactly($unlocks))->method('unlock');
+        $this->asyncManagement->expects($this->once())->method('queuePendingAuthorization')->with(self::CHARGE_ID);
+        $this->adapter->expects($this->never())->method('completeCheckoutSession');
+        $this->expectOrderIsKept();
+
+        $this->assertTrue($this->recover('Completed'));
+        $this->assertSame(self::CHARGE_ID, $this->storedTxnId);
+    }
+
+    public static function recoverLockProvider(): array
+    {
+        return [
+            'locked' => [function () {
+                return true;
+            }, 1],
+            'one lock per connection' => [function () {
+                throw new AlreadyExistsException(new Phrase('one lock only'));
+            }, 0],
+        ];
+    }
+
+    /**
+     * @dataProvider notRecoveredProvider
+     */
+    #[DataProvider('notRecoveredProvider')]
+    public function testSessionIsNotRecovered($sessionState, $isLocked, $orderState, $storedTxnId)
+    {
+        $this->lockManager->method('lock')->willReturn($isLocked);
+        $this->orderState = $orderState;
+        $this->storedTxnId = $storedTxnId;
+        $this->asyncManagement->expects($this->never())->method('queuePendingAuthorization');
+        $this->expectOrderIsKept();
+
+        $this->assertFalse($this->recover($sessionState));
+        $this->assertSame($storedTxnId, $this->storedTxnId);
+    }
+
+    public static function notRecoveredProvider(): array
+    {
+        $review = Order::STATE_PAYMENT_REVIEW;
+        return [
+            'session is open' => ['Open', true, $review, self::SESSION_ID],
+            'another request is running' => ['Completed', false, $review, self::SESSION_ID],
+            'order is canceled' => ['Completed', true, Order::STATE_CANCELED, self::SESSION_ID],
+            'order is processing' => ['Completed', true, Order::STATE_PROCESSING, self::SESSION_ID],
+            'payment is handled' => ['Completed', true, $review, self::CHARGE_ID],
+        ];
+    }
+
+    public function testRecoveryCanBeRepeatedWhenTheChargeCannotBeQueued()
+    {
+        $this->lockManager->method('lock')->willReturn(true);
+        $this->lockManager->expects($this->exactly(2))->method('unlock');
+        $attempts = 0;
+        $this->asyncManagement->method('queuePendingAuthorization')->willReturnCallback(function () use (&$attempts) {
+            if (++$attempts === 1) {
+                throw new \RuntimeException('db');
+            }
+        });
+
+        $this->assertFalse($this->recover('Completed'));
+        $this->assertSame(self::SESSION_ID, $this->storedTxnId);
+        $this->assertTrue($this->recover('Completed'));
+        $this->assertSame(self::CHARGE_ID, $this->storedTxnId);
     }
 
     public static function unavailableSessionProvider(): array
@@ -369,6 +606,20 @@ class CheckoutSessionManagementCompleteTest extends TestCase
     public static function lastOrderProvider(): array
     {
         return ['same order' => [self::ORDER_ID, 1], 'newer order' => [11, 0], 'no order' => [null, 0]];
+    }
+
+    private function assertPending(array $result)
+    {
+        $this->assertSame(['success' => false, 'message' => self::PENDING_MESSAGE], $result);
+    }
+
+    private function recover($sessionState)
+    {
+        return $this->management->recoverCompletedSession(
+            $this->session($sessionState),
+            self::SESSION_ID,
+            self::ORDER_ID
+        );
     }
 
     private function answerComplete($status, $sessionState)

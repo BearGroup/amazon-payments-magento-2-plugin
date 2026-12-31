@@ -16,6 +16,7 @@
 
 namespace Amazon\Pay\Model;
 
+use Amazon\Pay\Api\Data\AsyncInterface;
 use Magento\Sales\Api\Data\OrderInterface;
 
 class AsyncManagement
@@ -40,15 +41,23 @@ class AsyncManagement
     }
 
     /**
-     * Queue pending authorization for async processing.
+     * Queue pending authorization for async processing, unless it is already waiting there.
      *
      * @param string $pendingId (chargePermissionId)
      * @return void
      */
     public function queuePendingAuthorization($pendingId)
     {
-        $this->asyncFactory->create()
-            ->setPendingId($pendingId)
+        $async = $this->asyncFactory->create();
+        $pending = $async->getCollection()
+            ->addFieldToFilter(AsyncInterface::IS_PENDING, 1)
+            ->addFieldToFilter(AsyncInterface::PENDING_ACTION, self::ACTION_AUTH)
+            ->addFieldToFilter(AsyncInterface::PENDING_ID, $pendingId);
+        if ($pending->getSize()) {
+            return;
+        }
+
+        $async->setPendingId($pendingId)
             ->setPendingAction(self::ACTION_AUTH)
             ->save();
     }

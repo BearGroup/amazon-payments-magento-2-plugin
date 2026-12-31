@@ -30,6 +30,9 @@ class CleanUpIncompleteSessions
     public const SESSION_STATUS_STATE_OPEN = 'Open';
     public const SESSION_STATUS_STATE_COMPLETED = 'Completed';
 
+    // Orders of completed sessions are updated only up to this age, older ones need a manual check
+    protected const MAX_COMPLETED_ORDER_AGE_DAYS = 7;
+
     protected const LOG_PREFIX = 'AmazonCleanUpIncompleteSesssions: ';
 
     /**
@@ -138,15 +141,42 @@ class CleanUpIncompleteSessions
                     $this->checkoutSessionManagement->completeCheckoutSession($checkoutSessionId, null, $orderId);
                     break;
                 case self::SESSION_STATUS_STATE_COMPLETED:
-                    $logMessage = 'Checkout session Completed, nothing more needed: ';
-                    $logMessage .= $checkoutSessionId;
-                    $this->logger->debug(self::LOG_PREFIX . $logMessage);
+                    $this->processCompletedSession($transactionData, $amazonSession);
                     break;
             }
         } catch (\Exception $e) {
             $errorMessage = 'Unable to process checkoutSessionId: ' . $checkoutSessionId;
             $this->logger->error(self::LOG_PREFIX . $errorMessage . '. ' . $e->getMessage());
         }
+    }
+
+    /**
+     * Queue the charge of a completed session, so that the async process updates the order
+     *
+     * @param array $transactionData
+     * @param array $amazonSession
+     * @return void
+     */
+    private function processCompletedSession(array $transactionData, array $amazonSession)
+    {
+        $checkoutSessionId = $transactionData['checkout_session_id'];
+        // created_at is stored in UTC
+        $createdAt = strtotime($transactionData['created_at'] . ' UTC');
+
+        if ($createdAt < time() - self::MAX_COMPLETED_ORDER_AGE_DAYS * 86400) {
+            $logMessage = 'Checkout session Completed, but Order #' . $transactionData['increment_id'];
+            $logMessage .= ' is too old to be updated automatically: ' . $checkoutSessionId;
+            $this->logger->warning(self::LOG_PREFIX . $logMessage);
+            return;
+        }
+
+        $isQueued = $this->checkoutSessionManagement->recoverCompletedSession(
+            $amazonSession,
+            $checkoutSessionId,
+            $transactionData['order_id']
+        );
+        $logMessage = $isQueued ? 'charge queued: ' : 'charge not queued: ';
+        $this->logger->info(self::LOG_PREFIX . 'Checkout session Completed, ' . $logMessage . $checkoutSessionId);
     }
 
     /**

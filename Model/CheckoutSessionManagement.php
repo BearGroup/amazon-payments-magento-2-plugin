@@ -43,17 +43,25 @@ use Magento\Framework\Phrase\Renderer\Translate as Translate;
 use Magento\SalesRule\Model\Coupon\UpdateCouponUsages;
 use Magento\Customer\Api\AccountManagementInterface;
 use Magento\Framework\App\ObjectManager;
+use Magento\Framework\Exception\AlreadyExistsException;
 use Magento\Framework\Exception\EmailNotConfirmedException;
 use Magento\Framework\Exception\InvalidEmailOrPasswordException;
 use Magento\Framework\Exception\State\UserLockedException;
 use Magento\Framework\Lock\LockManagerInterface;
+use Magento\Store\Model\ScopeInterface;
 
 class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManagementInterface
 {
     protected const GENERIC_COMPLETE_CHECKOUT_ERROR_MESSAGE = 'Unable to complete Amazon Pay checkout.';
     protected const ADDRESS_CHANGED_CHECKOUT_ERROR_MESSAGE = 'Shipping address mismatch.';
 
+    private const PENDING_PAYMENT_MESSAGE = 'Amazon Pay is still processing your payment. '
+        . 'Please check your orders or contact us before you place the order again.';
+
+    private const SESSION_STATE_OPEN = 'Open';
     private const SESSION_STATE_COMPLETED = 'Completed';
+    // Error statuses that do not tell if the request was processed
+    private const TEMPORARY_ERROR_STATUSES = [408, 425, 429];
     private const SESSION_LOCK_PREFIX = 'amazon_pay_session_';
     private const SESSION_LOCK_TIMEOUT_SECONDS = 45;
 
@@ -639,15 +647,16 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
      */
     private function updateTransactionId($chargeId, $payment, $transaction)
     {
-        $transaction->setTxnId($chargeId);
-        $this->transactionRepository->save($transaction);
-
         $payment->setLastTransId($chargeId);
         $this->paymentRepository->save($payment);
 
         if ($invoice = $payment->getCreatedInvoice()) {
             $invoice->setTransactionId($chargeId)->save();
         }
+
+        // saved last: the payment counts as handled once the transaction has the charge ID
+        $transaction->setTxnId($chargeId);
+        $this->transactionRepository->save($transaction);
     }
 
     /**
@@ -700,7 +709,8 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
         if ($order->getBaseCurrencyCode() != $order->getOrderCurrencyCode()) {
             $formattedAmount = $formattedAmount . ' [' . $order->formatPriceTxt($payment->getAmountOrdered()) . ']';
         }
-        if ($this->amazonConfig->getPaymentAction() == PaymentAction::AUTHORIZE_AND_CAPTURE) {
+        $paymentAction = $this->amazonConfig->getPaymentAction(ScopeInterface::SCOPE_STORE, $order->getStoreId());
+        if ($paymentAction == PaymentAction::AUTHORIZE_AND_CAPTURE) {
             $message = __('Captured amount of %1 online.', $formattedAmount);
         } else {
             $message = __('Authorized amount of %1.', $formattedAmount);
@@ -786,19 +796,21 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
             );
         }
 
-        // Requests for the same session run one after another, so that each one sees the result of the previous one
-        $lockName = self::SESSION_LOCK_PREFIX . hash('md5', (string)$amazonSessionId);
         try {
-            $isLocked = $this->lockManager->lock($lockName, self::SESSION_LOCK_TIMEOUT_SECONDS);
+            $isLocked = $this->lockSession($amazonSessionId);
         } catch (\Exception $e) {
-            // The database lock of Magento 2.3 allows one lock per connection, and the cron already holds one
-            $this->logger->warning('Checkout session ' . $amazonSessionId . ' is not locked: ' . $e->getMessage());
-            $isLocked = null;
+            // Nothing is changed without the lock. The cleanup cron completes the session of a placed order later
+            return $this->handleCompleteCheckoutSessionError(
+                $orderId || $this->getTransaction($amazonSessionId)
+                    ? self::PENDING_PAYMENT_MESSAGE
+                    : self::GENERIC_COMPLETE_CHECKOUT_ERROR_MESSAGE,
+                'Unable to lock amazonSessionId: ' . $amazonSessionId . ' Error: ' . $e->getMessage()
+            );
         }
 
         if ($isLocked === false) {
             return $this->handleCompleteCheckoutSessionError(
-                self::GENERIC_COMPLETE_CHECKOUT_ERROR_MESSAGE,
+                self::PENDING_PAYMENT_MESSAGE,
                 'Another request is still completing amazonSessionId: ' . $amazonSessionId
             );
         }
@@ -807,9 +819,78 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
             return $this->processCheckoutSession($amazonSessionId, $cartId, $orderId);
         } finally {
             if ($isLocked) {
-                $this->lockManager->unlock($lockName);
+                $this->lockManager->unlock($this->getSessionLockName($amazonSessionId));
             }
         }
+    }
+
+    /**
+     * Queue the charge of a completed checkout session whose order is still in payment review
+     *
+     * @param array $amazonSession
+     * @param string $amazonSessionId
+     * @param int $orderId
+     * @return bool true if the charge is queued
+     * @throws \Exception
+     */
+    public function recoverCompletedSession(array $amazonSession, $amazonSessionId, $orderId)
+    {
+        if (($amazonSession['statusDetails']['state'] ?? null) !== self::SESSION_STATE_COMPLETED
+            || empty($amazonSession['chargeId'])
+        ) {
+            return false;
+        }
+
+        $isLocked = $this->lockSession($amazonSessionId);
+        if ($isLocked === false) {
+            return false;
+        }
+
+        try {
+            // read after the lock: the request that had it may have handled the payment
+            $order = $this->orderRepository->get($orderId);
+            if ($order->getState() !== \Magento\Sales\Model\Order::STATE_PAYMENT_REVIEW) {
+                return false;
+            }
+
+            return $this->queueCompletedSession($amazonSessionId, $amazonSession, $order, $this->getQuote($order));
+        } finally {
+            if ($isLocked) {
+                $this->lockManager->unlock($this->getSessionLockName($amazonSessionId));
+            }
+        }
+    }
+
+    /**
+     * Let the requests for one session run one after another, so that each one sees the result of the previous one
+     *
+     * @param string $amazonSessionId
+     * @return bool|null false if another request has the lock, null if the session is processed without a lock
+     * @throws \Exception
+     */
+    private function lockSession($amazonSessionId)
+    {
+        try {
+            return $this->lockManager->lock(
+                $this->getSessionLockName($amazonSessionId),
+                self::SESSION_LOCK_TIMEOUT_SECONDS
+            );
+        } catch (AlreadyExistsException $e) {
+            // The database lock of Magento 2.3 allows one lock per connection, and the cron already holds one
+            $this->logger->warning('Checkout session ' . $amazonSessionId . ' is not locked: ' . $e->getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * Get the name of the lock of a checkout session
+     *
+     * @param string $amazonSessionId
+     * @return string
+     */
+    private function getSessionLockName($amazonSessionId)
+    {
+        return self::SESSION_LOCK_PREFIX . hash('md5', (string)$amazonSessionId);
     }
 
     /**
@@ -868,7 +949,13 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
             }
 
             if ($amazonCheckoutResult['completedEarlier'] ?? false) {
-                $this->queueCompletedSession($amazonSessionId, $amazonCheckoutResult, $order, $quote);
+                // Amazon has the payment. If the charge is not queued here, the cleanup cron queues it later
+                $this->queueCompletedSession(
+                    $amazonSessionId,
+                    $amazonCheckoutResult['amazonCompleteCheckoutResult'],
+                    $order,
+                    $quote
+                );
                 $result['success'] = true;
                 return $result;
             }
@@ -962,32 +1049,66 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
      * The async process or the IPN then updates the order from the current charge state.
      *
      * @param string $amazonSessionId
-     * @param array $amazonCheckoutResult
+     * @param array $session
      * @param OrderInterface $order
      * @param CartInterface $quote
-     * @return void
+     * @return bool true if the charge is queued
      */
-    private function queueCompletedSession($amazonSessionId, $amazonCheckoutResult, $order, $quote)
+    private function queueCompletedSession($amazonSessionId, $session, $order, $quote)
     {
-        $session = $amazonCheckoutResult['amazonCompleteCheckoutResult'];
-
         try {
             $transaction = $this->getTransaction($amazonSessionId);
             if (!$transaction) {
                 // the payment was handled in the meantime
-                return;
+                return false;
             }
 
             $payment = $order->getPayment();
             $payment->setAdditionalInformation('charge_permission_id', $session['chargePermissionId'] ?? null);
-            // queued first: once the transaction has the charge ID, a repeated request does not get here again
+            // The transaction gets the charge ID last, so that a failed step is repeated by the cleanup cron
             $this->asyncManagement->queuePendingAuthorization($session['chargeId']);
             $this->updateTransactionId($session['chargeId'], $payment, $transaction);
-            $this->updateVaultToken($amazonSessionId, $session['chargePermissionId'] ?? null, $quote, $order);
         } catch (\Exception $e) {
             $this->logger->error(
                 'Unable to queue the charge of Order #' . $order->getIncrementId()
                 . ' chargeId: ' . $session['chargeId'] . ' Error: ' . $e->getMessage()
+            );
+            $this->keepInPaymentReview($order);
+            return false;
+        }
+
+        try {
+            $this->updateVaultToken($amazonSessionId, $session['chargePermissionId'] ?? null, $quote, $order);
+        } catch (\Exception $e) {
+            $this->logger->error(
+                'Unable to update the vault token of Order #' . $order->getIncrementId() . ' Error: ' . $e->getMessage()
+            );
+        }
+
+        return true;
+    }
+
+    /**
+     * Set payment review for an unpaid order, so that the cleanup cron checks its session again
+     *
+     * @param OrderInterface $order
+     * @return void
+     */
+    private function keepInPaymentReview($order)
+    {
+        $paymentReview = \Magento\Sales\Model\Order::STATE_PAYMENT_REVIEW;
+        // the cron selects the orders by status
+        if ((float)$order->getTotalPaid()
+            || ($order->getState() === $paymentReview && $order->getStatus() === $paymentReview)
+        ) {
+            return;
+        }
+
+        try {
+            $this->setPending($order->getPayment());
+        } catch (\Exception $e) {
+            $this->logger->error(
+                'Unable to set payment review for Order #' . $order->getIncrementId() . ' Error: ' . $e->getMessage()
             );
         }
     }
@@ -1052,6 +1173,14 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
             return [
                 'success' => false,
                 'message' => $this->getCanceledMessage($amazonSession),
+            ];
+        }
+
+        // the charge of a completed session belongs to the order that is already placed
+        if ($amazonSession['statusDetails']['state'] == self::SESSION_STATE_COMPLETED) {
+            return [
+                'success' => false,
+                'message' => $this->getTranslationString(self::GENERIC_COMPLETE_CHECKOUT_ERROR_MESSAGE),
             ];
         }
 
@@ -1181,7 +1310,9 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
      */
     protected function updateVaultToken($amazonSessionId, $chargePermissionId, $quote, $order)
     {
-        if ($this->amazonConfig->isVaultEnabled() && $this->subscriptionManager->hasSubscription($quote)) {
+        if ($this->amazonConfig->isVaultEnabled(ScopeInterface::SCOPE_STORE, $order->getStoreId())
+            && $this->subscriptionManager->hasSubscription($quote)
+        ) {
             $token = $this->paymentTokenManagement->getByGatewayToken(
                 $amazonSessionId,
                 Config::CODE,
@@ -1401,8 +1532,8 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
      */
     private function placeOrCollectOrder($amazonSessionId, $cartId)
     {
-        // If cartId passed, an order still needs to be placed
-        if ($cartId) {
+        // If cartId passed, an order still needs to be placed, unless the session already has one
+        if ($cartId && !$this->getTransaction($amazonSessionId)) {
             try {
                 $result = $this->placeOrder($amazonSessionId, $cartId);
             } catch (\Exception $e) {
@@ -1467,9 +1598,11 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
             $amazonCompleteCheckoutResult = ['message' => $e->getMessage()];
         }
 
-        $completeCheckoutStatus = $amazonCompleteCheckoutResult['status'] ?? '404';
+        $completeCheckoutStatus = (int)($amazonCompleteCheckoutResult['status'] ?? 0);
 
-        if (!preg_match('/^2\d\d$/', $completeCheckoutStatus)) {
+        if ($completeCheckoutStatus < 200 || $completeCheckoutStatus > 299) {
+            $isRejected = $completeCheckoutStatus >= 400 && $completeCheckoutStatus < 500
+                && !in_array($completeCheckoutStatus, self::TEMPORARY_ERROR_STATUSES, true);
 
             try {
                 $session = $this->amazonAdapter->getCheckoutSession(
@@ -1490,14 +1623,14 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
                 ];
             }
 
-            // The order is kept in payment review, where the cleanup cron checks the session again
-            if ($sessionState === null) {
-                if (!(float)$order->getTotalPaid()) {
-                    $this->setPending($order->getPayment());
-                }
+            // The result is not known yet: the order is kept in payment review, and the cleanup cron checks it again
+            if ($sessionState === null || ($sessionState === self::SESSION_STATE_OPEN && !$isRejected)) {
+                $this->keepInPaymentReview($order);
                 return $this->handleCompleteCheckoutSessionError(
-                    self::GENERIC_COMPLETE_CHECKOUT_ERROR_MESSAGE,
-                    'The state of the checkout session is not available. amazonSessionId: ' . $amazonSessionId
+                    self::PENDING_PAYMENT_MESSAGE,
+                    'Order #' . $order->getIncrementId() . ' stays in payment review. amazonSessionId: '
+                    . $amazonSessionId . ' session state: ' . ($sessionState ?? 'not available')
+                    . ' Error: ' . ($amazonCompleteCheckoutResult['message'] ?? $completeCheckoutStatus)
                 );
             }
 
@@ -1551,9 +1684,13 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
             $chargeId = $amazonCompleteCheckoutResult['chargeId'];
             $transaction = $this->getTransaction($amazonCompleteCheckoutResult['checkoutSessionId']);
             $completeCheckoutStatus = $amazonCompleteCheckoutResult['status'] ?? '404';
+            // the cron runs in the admin store, so the settings are read for the store of the order
+            $storeId = $order->getStoreId();
+            $authorizationMode = $this->amazonConfig->getAuthorizationMode(ScopeInterface::SCOPE_STORE, $storeId);
 
             if ($completeCheckoutStatus != '202' &&
-                $this->amazonConfig->getPaymentAction() == PaymentAction::AUTHORIZE_AND_CAPTURE) {
+                $this->amazonConfig->getPaymentAction(ScopeInterface::SCOPE_STORE, $storeId)
+                    == PaymentAction::AUTHORIZE_AND_CAPTURE) {
                 // capture on Amazon Pay
                 $this->amazonAdapter->captureCharge(
                     $order->getStoreId(),
@@ -1563,7 +1700,7 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
                 );
                 $this->setProcessing($payment, false);
                 // capture and invoice on the Magento side
-                if ($this->amazonConfig->getAuthorizationMode() == AuthorizationMode::SYNC) {
+                if ($authorizationMode == AuthorizationMode::SYNC) {
                     $this->asyncCharge->capture($order, $chargeId, $order->getGrandTotal());
                 }
             }
@@ -1588,7 +1725,7 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
                     break;
                 case 'Authorized':
                     $this->setProcessing($payment);
-                    if ($this->amazonConfig->getAuthorizationMode() == AuthorizationMode::SYNC_THEN_ASYNC) {
+                    if ($authorizationMode == AuthorizationMode::SYNC_THEN_ASYNC) {
                         $this->addCaptureComment($payment, $amazonCharge['chargePermissionId']);
                     }
                     break;
@@ -1597,7 +1734,7 @@ class CheckoutSessionManagement implements \Amazon\Pay\Api\CheckoutSessionManage
                     $transaction->setIsClosed(true);
                     $this->setProcessing($payment, false);
 
-                    if ($this->amazonConfig->getAuthorizationMode() == AuthorizationMode::SYNC_THEN_ASYNC) {
+                    if ($authorizationMode == AuthorizationMode::SYNC_THEN_ASYNC) {
                         // capture and invoice on the Magento side
                         $this->asyncCharge->capture($order, $chargeId, $quote->getGrandTotal());
                     }

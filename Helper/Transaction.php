@@ -118,6 +118,8 @@ class Transaction
             ->where('so.created_at <= ?', $maxOrderPlacedTime)
             // Amazon Pay orders only
             ->where('sop.method = ?', Config::CODE)
+            // Newest first, so that old orders that stay in the list do not take the place of new ones
+            ->order('so.entity_id DESC')
             // Meter to reduce load
             ->limit($this->limit);
 
